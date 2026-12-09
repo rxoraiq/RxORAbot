@@ -35,6 +35,13 @@ The calculator displays the arithmetic result to two decimal places. That displa
 - If no maximum is entered, the interface explicitly says that maximum-dose safety was not checked.
 - The formula and route are displayed so the user can review the entered assumptions.
 
+## Phase 3.4 numerical validation notes
+- The calculation module rejects numeric inputs and derived outputs outside its engineering range (`0 < value <= 1e12`). This is a software range guard, not a clinically acceptable weight, concentration, dose, volume or rate range.
+- Infusion duration is additionally bounded to `1e9` minutes to reject unsupported numeric input. This is not an administration-duration recommendation.
+- Maximum-dose checks compare unrounded arithmetic values with the maximum values entered by the user. An exact match is reported as within the entered limit; a value above it is flagged. This comparison does not verify whether the entered maximum is medically correct.
+- Mass and volume conversions are supported only within their respective dimensions. A conversion that underflows to zero or exceeds the supported numeric range is rejected.
+- Adult-context, pediatric-context and neonatal-context automated cases are synthetic arithmetic fixtures only. They do not define population weight bands, age limits, minimum doses, maximum doses or dosing recommendations.
+
 ## Patient context fields
 The interface allows the user to record age group (newborn, infant, child, adolescent, adult or older adult), age and units, pregnancy, breastfeeding, kidney disease, liver disease, diabetes, hypertension, cardiac/rhythm condition, asthma, epilepsy/seizure disorder, immunocompromised status, known drug allergy and another relevant condition. These are contextual flags only. They are not yet evaluated against a validated medication database and must not be presented as a completed safety screen.
 
