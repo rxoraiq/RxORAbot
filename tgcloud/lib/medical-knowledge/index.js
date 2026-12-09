@@ -45,3 +45,11 @@ export {
   createDrugSafetyAssessment,
   getDrugSafetyDomain
 } from './drug-safety-engine.js';
+
+export {
+  DRUG_INTERACTIONS_DUPLICATE_VERSION,
+  INTERACTION_REVIEW_STATUS,
+  DUPLICATE_THERAPY_STATUS,
+  createDrugInteractionReview,
+  createDuplicateTherapyReview
+} from './drug-interactions-duplicate-therapy.js';
