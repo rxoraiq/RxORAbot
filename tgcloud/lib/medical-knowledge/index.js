@@ -70,3 +70,8 @@ export {
   createIqProductVerificationCandidate,
   canPublishIqProductVerificationCandidate
 } from './iq-product-verification.js';
+
+export {
+  IQ_PRODUCT_VERIFICATION_STAGING_VERSION,
+  createIqProductVerificationStagingBatch
+} from './iq-product-verification-staging.js';
