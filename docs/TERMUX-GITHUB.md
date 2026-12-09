@@ -1,50 +1,87 @@
-# Termux + GitHub setup
+# Apply RxORA V2.3.1 Phase 1 in Termux
 
-## 1) Prepare Termux
-Use a current Termux build from a supported distribution source. Old Play Store builds are deprecated.
-```bash
-pkg update -y && pkg upgrade -y
-pkg install nodejs-lts git gh openssh unzip nano -y
-node --version
-npm --version
-git --version
-gh --version
-```
-Telegram Serverless CLI requires Node.js 18 or newer. If `nodejs-lts` is not present in your configured repository, try `pkg install nodejs`.
+This is an overlay update for the existing project. It is not a fresh installation. The existing V2.3 Telegram Serverless deployment and database must be preserved.
 
-Optional access to Android shared storage:
+## 1. Keep the existing project and private files
+
 ```bash
-termux-setup-storage
+cd ~/RxORA-Telegram-Serverless-V2
 ```
 
-## 2) Extract project
+Do not delete or replace `.git`, `.tgcloud/credentials`, `tgcloud/lib/private-config.js`, or the existing owner Telegram ID. The update archive intentionally excludes those files, as well as `node_modules`, `dist` and environment secrets.
+
+## 2. Extract the update ZIP
+
+Place `RxORA-V2.3.1-Phase1-Update.zip` in Android Downloads, then run:
+
 ```bash
-cd ~
-unzip ~/storage/downloads/RxORA-Telegram-Serverless-V2.zip
-cd RxORA-Telegram-Serverless-V2
-npm install
+unzip -o ~/storage/downloads/RxORA-V2.3.1-Phase1-Update.zip -d "$PWD"
+```
+
+## 3. Verify support identity and secret exclusion
+
+```bash
+grep -E "OWNER_TELEGRAM_IDS|BOT_USERNAME|SUPPORT_USERNAME|WHATSAPP_NUMBER" tgcloud/lib/private-config.js
+git check-ignore -v tgcloud/lib/private-config.js
+grep -Rni "Farmosia" miniapp/src tgcloud/lib/roles.js tgcloud/handlers docs/examples/private-config.example.js
+```
+
+Expected:
+- `SUPPORT_USERNAME` is exactly `Farmosia` (case-sensitive spelling).
+- WhatsApp is `9647806412684` if configured.
+- Owner ID and bot username are unchanged.
+- `git check-ignore` confirms `tgcloud/lib/private-config.js` is ignored.
+- The application and shared server configuration reference the canonical `Farmosia` support account.
+
+If the local support name is still the old spelling, change only that setting; do not recreate or overwrite the owner config:
+
+```bash
+sed -i "s/^export const SUPPORT_USERNAME = .*/export const SUPPORT_USERNAME = 'Farmosia';/" tgcloud/lib/private-config.js
+```
+
+## 4. Build and inspect before deployment
+
+```bash
+npm test
 npm run build
+npx tgcloud status
+npx tgcloud diff
 ```
 
-## 3) Push into the existing repository
-The supplied repository is `https://github.com/rxoraiq/RxORAbot.git` and was verified as an empty repository on `main`. It is currently **public**. Because this project is intended to handle health-related data, change it to **Private** in GitHub Settings → General → Change repository visibility before publishing the source, if that matches your intended collaboration model.
+Review every listed change. This phase adds `tgcloud/endpoints/savePreferences.js` and updates existing handlers, account/profile logic and static Mini App files.
 
-Then run from the project root:
+**No database schema migration is intended.** If `tgcloud diff` shows any change to `tgcloud/schema.js`, a new table, a removed index or another schema operation, stop and send the full diff for review. Do not run `npx tgcloud migrate` for this phase unless a separately reviewed schema change makes it necessary.
+
+## 5. Deploy the reviewed update
+
+Only after `npm run build` succeeds and the diff contains no unexpected schema changes:
+
 ```bash
-git init -b main
-git add .
-git status
-git commit -m "Initial RxORA Telegram Serverless V2"
-gh auth login
-git remote add origin https://github.com/rxoraiq/RxORAbot.git
-git push -u origin main
+npm run deploy
+npx tgcloud webhook sync
+npx tgcloud status
+npx tgcloud diff
 ```
-If `origin` already exists, use `git remote set-url origin https://github.com/rxoraiq/RxORAbot.git` instead. Never commit `.tgcloud/credentials`, Bot API tokens, CLI access tokens or external provider keys.
 
-## 4) Normal Git workflow
+Expected: deployment succeeds, webhook is in sync, static files are up to date, and `tgcloud diff` reports no pending changes. If a webhook update is requested, inspect it; this update does not intentionally add a new webhook update type.
+
+## 6. Test the bot and Mini App
+
+Follow `docs/PHASE1-VALIDATION.md`. Test with a non-patient test account. Do not send real prescriptions, patient records or sensitive medical information; secure upload/OCR are not active.
+
+## 7. Commit the reviewed source to GitHub
+
 ```bash
-git status
+git status --short
 git add .
-git commit -m "Describe the change"
+git status --short
+```
+
+Review the staged paths. `tgcloud/lib/private-config.js`, `.tgcloud/credentials`, tokens, `.env`, private keys and patient files must not be staged. Then:
+
+```bash
+git commit -m "RxORA V2.3.1 Phase 1 stability and UX"
 git push
 ```
+
+Keep the repository Private. A Git push does not deploy Telegram Serverless; deployment is performed separately by `npm run deploy`.

@@ -1,0 +1,12 @@
+{
+  "catalogVersion": "0.0.0-empty",
+  "jurisdiction": "IQ",
+  "status": "not-populated",
+  "records": [],
+  "policy": {
+    "noSyntheticDrugRecords": true,
+    "noClinicalFactWithoutEvidence": true,
+    "noClinicalActivationWithoutReview": true,
+    "noPriceWithoutPriceKindAndObservationDate": true
+  }
+}

@@ -1,48 +1,42 @@
 # RxORA bot identity, owner access and support
 
 ## Public bot identity
-- Bot username: `@RxORAgent`
-- Telegram Mini App: `https://app9244204074.tgcloud.ai/`
-- Support contact: `@Farmosia` (`https://t.me/Farmosia`)
+- Bot: `@RxORAgent`
+- Mini App: `https://app9244204074.tgcloud.ai/`
+- Telegram Serverless app: `app9244204074`
+- Official support Telegram: `@Farmosia` — `https://t.me/Farmosia`
+- WhatsApp support: `+964 780 641 2684` — `https://wa.me/9647806412684`
 
-## Owner identity
-The owner is authorized by a numeric Telegram user ID provided by the project owner. The owner's username is for human reference only and must never be used for authorization because usernames can change.
+## Owner identity and local configuration
+The owner is authorized only by a numeric Telegram ID in the local, git-ignored `tgcloud/lib/private-config.js`. A username must never be used for access control. Preserve the existing owner ID and bot username. Do not recreate the private module over an existing file.
 
-To keep the numeric owner ID out of the public Git repository, create this **local-only module** in Termux. `.gitignore` excludes it from Git, while TgCloud includes it as a Serverless module during `tgcloud push`:
+The local-only configuration should contain these public support values:
+
+```js
+export const SUPPORT_USERNAME = 'Farmosia';
+export const WHATSAPP_NUMBER = '9647806412684';
+```
+
+The actual owner ID, bot token and other secrets must remain private. Confirm the module stays ignored:
 
 ```bash
-cat > tgcloud/lib/private-config.js <<'EOF'
-export const OWNER_TELEGRAM_IDS = [123456789]; // replace with the owner Telegram numeric ID locally
-export const BOT_USERNAME = 'RxORAgent';
-export const SUPPORT_USERNAME = 'Farmosia';
-export const MINI_APP_URL = 'https://app9244204074.tgcloud.ai/';
-EOF
-
 git check-ignore -v tgcloud/lib/private-config.js
 ```
 
-The last command must show that `tgcloud/lib/private-config.js` is ignored. Do not force-add this file. TgCloud deploys JavaScript modules under `tgcloud/lib/` even though this one is ignored by Git; it must exist locally before deployment.
-
 ## Roles
-- Owner (configured numeric Telegram ID): `/admin` and Mini App owner overview. Authorization checks use the numeric ID server-side.
-- Support (`@Farmosia`): contact link only. Support does not get database, prescription or admin access.
+- Owner: authorized by numeric Telegram ID, checked on the server.
+- Support: `@Farmosia`, contact-only. Support has no owner/admin role.
 - Regular users: normal bot and Mini App features subject to consent and feature readiness.
 
 ## Commands
-- `/start`, `/menu`: main menu and Mini App button in private chat.
-- `/app`: open the hosted Mini App.
-- `/id`: show the current sender their own Telegram numeric ID.
-- `/admin`: owner-only aggregate dashboard; no patient-level records are shown.
-- `/support`: open the support contact.
+- `/start`: welcome and the main menu.
+- `/menu`: show the main menu without repeating the full welcome message.
+- `/app`: open the Mini App.
+- `/id`: show the sender's own Telegram ID in private chat only.
+- `/admin`: owner-only summary and Mini App owner-console link.
+- `/plans`: open the Premium plans area.
+- `/activate`: explain where to redeem a single-use account-bound code.
+- `/support`: open the official support contact.
+- `/paysupport`: provide payment-support guidance and the support contact.
 
-## Deployment order
-After creating the local private config:
-```bash
-npm run build
-npx tgcloud status
-npx tgcloud diff
-npm run deploy
-npx tgcloud webhook sync
-npx tgcloud status
-```
-No database migration is required for these identity/role changes; no schema tables are added.
+Support does not receive database, prescription or admin access. The canonical support username is `Farmosia`; keep the same spelling in all user-facing surfaces and links.

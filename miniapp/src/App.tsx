@@ -1,186 +1,1097 @@
-import { useEffect, useState } from 'react';
+import { useCallback, useEffect, useId, useMemo, useRef, useState } from 'react';
+import { createPortal } from 'react-dom';
 import {
-  Activity, Bell, BookOpen, CalendarClock, ChevronRight, Clock3, FileText,
-  Globe2, Languages, LockKeyhole, Pill, ScanLine, ShieldCheck, Sparkles,
-  UserRound, Home, CircleHelp
+  Activity, AlertTriangle, ArrowLeft, ArrowRight, ArrowUpRight, BadgeCheck,
+  Bell, BookOpen, Calculator, Camera, Check, ChevronDown, ChevronRight,
+  CircleHelp, Clipboard, Clock3, CreditCard, FileImage, FileText, FlaskConical,
+  FolderOpen, Globe2, HeartPulse, House, Languages, LockKeyhole,
+  MessageCircle, Paperclip, Pill, Plus, ScanLine, Settings2, ShieldAlert,
+  ShieldCheck, Sparkles, Sun, Upload, UserRound, X, Zap, Bot, RotateCcw,
+  Copy, Trash2, ExternalLink, Smartphone, Stethoscope, FilePlus2, Maximize2
 } from 'lucide-react';
 import { callEndpoint } from './serverless';
+import { isLocalPreviewRuntime, telegramApp } from './telegram';
+import MedicalCalculationWorkspace, { type CalculationHistoryEntry } from './MedicalCalculationWorkspace';
 
 type Lang = 'en' | 'ar';
-type Page = 'home' | 'scan' | 'drugs' | 'schedule' | 'profile' | 'admin';
-type Profile = {
-  telegramId: number;
-  firstName: string;
-  language: Lang;
-  timezone: string;
-  policyVersion: string;
-  privacyAcknowledged: boolean;
-  healthProcessingGranted: boolean;
-  isOwner: boolean;
-  botUsername: string;
-  supportUsername: string;
-  supportUrl: string | null;
+type Theme = 'dark' | 'light' | 'black';
+type Page = 'home' | 'assistant' | 'scan' | 'calculator' | 'clinical' | 'notifications' | 'schedule' | 'premium' | 'profile' | 'settings' | 'legal' | 'admin';
+type Plan = {
+  slug: string; nameEn: string; nameAr: string; descriptionEn: string; descriptionAr: string;
+  durationUnit: 'month' | 'day'; durationValue: number; priceStars: number | null;
+  active: boolean; allowRecurring: boolean; configured: boolean; sortOrder?: number;
 };
-const text = {
+type Profile = {
+  telegramId: number; firstName: string; username?: string; language: Lang; timezone: string;
+  policyVersion: string; privacyAcknowledged: boolean; termsAcknowledged: boolean;
+  healthProcessingGranted: boolean; isOwner: boolean; botUsername: string;
+  supportUsername: string; supportUrl: string | null; whatsappNumber: string; whatsappUrl: string;
+  photoUrl?: string | null; botOwnerHasPremium?: boolean;
+  premiumEmojiId?: string | null; premiumEmojiFallback?: string | null;
+  subscription?: { planSlug: string; endsAt: number; autoRenew: boolean; status: string } | null;
+};
+type Billing = { plans: Plan[]; subscription: Profile['subscription']; isOwner: boolean; pricesPending: boolean };
+type AdminOverview = Record<string, number>;
+type AdminRecords = {
+  subscriptions: Array<{id:number;tgId:number;planSlug:string;status:string;source:string;startsAt:number;endsAt:number;autoRenew:boolean;telegramChargeId:string|null}>;
+  plans: Plan[];
+  activationCodes: Array<{id:number;planSlug:string;boundTelegramId:number;purpose:string;status:string;expiresAt:number;redeemedAt:number|null;createdAt:number}>;
+  payments: Array<{id:number;tgId:number;planSlug:string;amountStars:number;currency:string;status:string;recurring:boolean;telegramChargeId:string|null;createdAt:number}>;
+};
+type EmojiAsset = {id:number;customEmojiId:string;fallbackEmoji:string;label:string;stickerSetName:string|null;active:boolean;createdAt:number};
+type FilePreview = { file: File; url: string; id: string };
+
+const copy = {
   en: {
-    welcome: 'Your intelligent prescription companion',
-    sub: 'A calmer, clearer way to understand medication information.',
-    scan: 'Prescription reader', drugs: 'Drug information',
-    schedule: 'Medication reminders', profile: 'Account & privacy',
-    home: 'Home', scanTab: 'Scan', drugTab: 'Drugs', scheduleTab: 'Reminders',
-    privacy: 'Privacy comes first', privacyText: 'RxORA is being configured. Do not submit real prescriptions until secure upload, processing consent and medical review are enabled.',
-    accept: 'I have read the privacy notice',
-    continue: 'Continue', notReady: 'Not enabled yet', scanText: 'Secure prescription image upload and OCR will be activated in a later milestone. Do not upload real prescriptions yet.',
-    drugText: 'A verified, licensed medication reference source has not been connected yet. RxORA will not show invented drug facts.',
-    reminderText: 'The reminder scheduler is a technical preview. Do not rely on it for time-critical or safety-critical medication.',
-    firstName: 'Account', timezone: 'Time zone', language: 'Language', sources: 'Sources & verification',
-    help: 'Help & safety', support: 'Contact support', owner: 'Owner dashboard', delete: 'Delete my RxORA data', deleteConfirm: 'Delete this Telegram account’s RxORA database records?',
-    deleted: 'RxORA application records deleted.', back: 'Back', loading: 'Loading…', error: 'Could not load RxORA data.',
-    notice: 'Informational support only — not diagnosis, prescribing or emergency care.', adminTitle: 'Owner dashboard', adminHint: 'Aggregate system counts only. No patient-level prescription content is displayed.'
+    appTag:'Understand Every Prescription.', hello:'Clarity for every prescription.',
+    sub:'A carefully designed workspace for prescription understanding and medication safety information.',
+    home:'Home', assistant:'AI assistant', scan:'Prescriptions', calculator:'Dose calculator',
+    clinical:'Drug safety center', notifications:'Notifications', reminders:'Reminders', premium:'Premium',
+    profile:'My profile', admin:'Owner console', services:'Clinical workspace',
+    privacyGate:'Before you continue', termsCheck:'I agree to the Terms of Service.',
+    privacyCheck:'I have read the Privacy Notice.', continue:'Continue', privacy:'Privacy', terms:'Terms', safety:'Medical safety',
+    scanCopy:'Choose a prescription image or PDF to preview it on this device. Secure upload, OCR, storage and medication matching are not connected yet. Do not send real patient records until the secure workflow is released.',
+    drugCopy:'A licensed medication reference provider has not been connected. Drug interaction checks, alternatives, contraindications and live prices are therefore unavailable.',
+    reminderCopy:'Reminder delivery is not active. Do not rely on RxORA for time-critical medication alerts.',
+    disabled:'Not connected yet', profileTitle:'Account & preferences', support:'Contact support',
+    legalTitle:'Legal & safety center', legalHint:'Review the documents before you use paid or health-related features.',
+    premiumTitle:'Choose your RxORA access', premiumHint:'Select a duration and review the price, availability and plan terms before continuing with Telegram Stars.',
+    premiumKicker:'RXORA MEMBERSHIP', choosePlan:'Choose your plan', selectedPlanLabel:'Selected plan', planAvailability:'Availability', planTotal:'Total plan price', planOptions:'Available durations',
+    planDetails:'Plan details', included:'What this plan includes', usageLimits:'Usage limits', usageLimitsUnavailable:'Specific usage quotas are not published in the current plan settings. We will show verified limits here when they are configured.',
+    planTerms:'Terms and conditions', privacyDetails:'Privacy and data use', medicalDetails:'Medical safety', paymentDetails:'Payment and cancellation',
+    planDescriptionUnavailable:'No additional plan description has been provided yet.', notConfigured:'Not available for purchase', configuredPlan:'Available for purchase', starsPaymentInfo:'Digital services in Telegram are paid for using Telegram Stars. The final price is shown above before you confirm.',
+
+    pricePending:'Price to be announced', stars:'Stars', duration:'Duration', buy:'Continue with Stars',
+    autoRenew:'Enable monthly automatic renewal', redeem:'I have an activation code',
+    codePlaceholder:'Paste your single-use code here', paste:'Paste', activate:'Activate',
+    subscription:'Current subscription', noSubscription:'No active Premium subscription.', cancelRenewal:'Cancel auto-renewal',
+    renewalCancelled:'Auto-renewal has been cancelled. Access remains until the paid-through date.',
+    expiry:'Expires', loading:'Loading…', error:'Something went wrong.',
+    ownerTitle:'Owner control center', ownerHint:'Restricted to the configured owner Telegram ID. Support staff do not receive administrative access.',
+    refresh:'Refresh data', plansTab:'Plans & pricing', paymentsTab:'Payments', codesTab:'Activation codes',
+    emojiTab:'Premium emoji', operationsTab:'Overview', save:'Save changes', issueCode:'Issue single-use code',
+    targetId:'Recipient Telegram ID', issuePlan:'Grant plan', codePurpose:'Grant purpose', validity:'Code validity (hours)', issue:'Generate code',
+    codeGenerated:'Code generated — copy it now. It is not stored in readable form.', planPrice:'Price in Telegram Stars',
+    planEnabled:'Plan enabled', recurring:'Allow monthly auto-renewal', monthly:'Monthly', halfYear:'Half-year', annual:'Annual', custom:'Custom',
+    paid:'Paid', refund:'Refund Stars', used:'Used', issued:'Issued', active:'Active',
+    emojiInbox:'Send one or more Premium custom emojis to @RxORAgent from the owner account. They are collected here.',
+    emojiLimit:'Custom emoji can render in bot messages only when Telegram grants the bot the required sending rights. Standard fallback emoji are always retained.',
+    legalOpen:'Open full document', back:'Back', deleteData:'Delete my application data',
+    notice:'Informational assistance only — not diagnosis, prescribing or emergency care.',
+    fullscreen:'Fullscreen', on:'On', off:'Off', noNotifications:'No notifications are available yet.', fullscreenUnsupported:'Fullscreen mode is not available in this Telegram version.', planNotReady:'This plan is not configured for purchase yet.',
+    starsOnly:'Digital services purchased inside Telegram must be paid for using Telegram Stars.',
+    supportCode:'Support-issued codes are for complimentary, beta, goodwill or service-recovery access. They are not an alternative payment method for digital services inside Telegram.',
+    supportCodeCta:'No code? Request a support-issued activation code', supportCodeCtaHint:'We will prepare a message with your selected plan and Telegram account ID. Review it and send it yourself.', supportCodeCtaAction:'Contact support', supportCodeEligibility:'Support-issued codes are limited to complimentary, beta, goodwill or service-recovery access. They are not an alternative payment method for Telegram digital services.',
+    camera:'Take a photo', upload:'Choose from device', localPreview:'Local preview only — nothing has been uploaded.',
+    remove:'Remove', clear:'Clear selection', noFiles:'No files selected yet.',
+    assistantHint:'RxORA AI chat is being prepared. The AI provider is not connected yet, so messages are not sent or answered.',
+    assistantPlaceholder:'AI chat will be enabled after provider setup',
+    calculatorHint:'Arithmetic only. Enter the dose already prescribed by a qualified clinician; RxORA does not choose a drug or recommend a dose.',
+    actualWeight:'Measured weight (kg)', doseMode:'Prescribed dose type', perDose:'mg/kg per dose', perDay:'mg/kg per day',
+    doseFactor:'Prescribed amount (mg/kg)', concentration:'Medicine concentration', strength:'Amount of medicine (mg)', volume:'In this volume (mL)',
+    frequency:'Doses per day', maxDose:'Maximum per dose (mg) — optional', maxDay:'Maximum per day (mg) — optional',
+    route:'Route (context only)', oral:'Oral', iv:'IV', im:'IM', calculation:'Calculation', calculate:'Calculate', doseMg:'Calculated amount per dose',
+    doseMl:'Calculated volume per dose', totalDay:'Calculated total per day', formula:'Formula', noCalculation:'Enter valid positive values to calculate.',
+    maxExceeded:'Entered maximum exceeded. Stop and verify the prescribed limits.', maxNotChecked:'No maximum limit was entered; maximum-dose safety has not been checked.',
+    arithmeticWarning:'This is a mathematical conversion only. It does not confirm that the selected medicine, dose, route, interval or duration is clinically appropriate.',
+    contextTitle:'Patient context (not automatically checked)', age:'Age', ageGroup:'Patient age group', newborn:'Newborn', infant:'Infant', child:'Child', adolescent:'Adolescent', adult:'Adult', elderly:'Older adult', years:'Years', months:'Months', pregnancy:'Pregnant', breastfeeding:'Breastfeeding',
+    kidney:'Kidney disease', liver:'Liver disease', diabetes:'Diabetes', hypertension:'High blood pressure', heart:'Heart condition / rhythm problem', asthma:'Asthma', epilepsy:'Epilepsy / seizure disorder', immunocompromised:'Immunocompromised', allergy:'Known drug allergy', otherCondition:'Other relevant condition', contextHint:'These flags are for discussion with the treating professional. They are not yet matched against a validated interaction or contraindication database.',
+    interactions:'Drug interactions', alternatives:'Alternatives', prices:'Medicine prices', warnings:'Warnings & precautions',
+    clinicalUnavailable:'Not available until a verified drug-data provider and regional source are connected. No interaction, alternative or price result is generated from guesses.',
+    notificationsHint:'No live notification feed is connected yet.', notificationsStatus:'Feed not connected', notificationsEmptyDetail:'Your inbox is currently empty. Supported account and service updates will appear here after the notification feed is connected.', notificationsNoSamples:'No sample or placeholder notifications are shown.', all:'All', unread:'Unread', safetyAlerts:'Safety', system:'System',
+    settingsTitle:'Settings & navigation', settingsHint:'Manage your preferences and open every RxORA section from one place.', navigationSection:'Navigation', preferencesSection:'Preferences', supportSection:'Support & policies', noOptionsFound:'No options found', appearance:'Appearance', dark:'Dark', light:'Light', black:'Black', language:'Language',
+    timezone:'Time zone', useDeviceTimeZone:'Use device time zone', timezoneSaved:'Time zone saved.', preferenceSaved:'Preferences saved.',
+    showTelegramId:'Show my Telegram ID', hideTelegramId:'Hide my Telegram ID', copyTelegramId:'Copy ID', bootstrapFailed:'RxORA could not load your account. Check your connection and try again.', retry:'Retry',
+    fullscreenFailed:'Telegram could not enter fullscreen. You can continue using the app normally.', filesMaxCount:'You can select up to 10 files.', duplicateFiles:'Duplicate files were skipped.', fileTypeUnsupported:'Only JPG, PNG, WEBP and PDF files are supported.',
+    account:'Telegram account', openTelegram:'Open Telegram support', openWhatsapp:'WhatsApp support',
+    copyCode:'Copy', fileLimit:'Select images or PDF documents. Review each file before any future upload.',
+    reminderStatus:'Reminder delivery is not configured yet.', uploadSecure:'Secure upload is being prepared.', noPlans:'No plans are configured yet.',
   },
   ar: {
-    welcome: 'رفيقك الذكي لفهم الوصفات والأدوية',
-    sub: 'طريقة أوضح وأكثر تنظيماً لفهم المعلومات الدوائية.',
-    scan: 'قارئ الوصفات', drugs: 'معلومات الأدوية',
-    schedule: 'تذكيرات الأدوية', profile: 'الحساب والخصوصية',
-    home: 'الرئيسية', scanTab: 'الوصفات', drugTab: 'الأدوية', scheduleTab: 'التذكيرات',
-    privacy: 'الخصوصية أولاً', privacyText: 'يجري إعداد RxORA. لا ترسل وصفات طبية حقيقية قبل تفعيل الرفع الآمن وموافقة معالجة البيانات والمراجعة الطبية.',
-    accept: 'قرأت إشعار الخصوصية',
-    continue: 'متابعة', notReady: 'غير مفعّل حالياً', scanText: 'سيتم تفعيل رفع صور الوصفات ومعالجتها بطريقة آمنة في مرحلة لاحقة. لا ترفع وصفات حقيقية الآن.',
-    drugText: 'لم يتم ربط مصدر دوائي مرخّص وموثوق بعد؛ لذلك لن يعرض RxORA معلومات دوائية مخمّنة.',
-    reminderText: 'محرك التذكيرات في مرحلة الإعداد التقني. لا تعتمد عليه للأدوية الحرجة أو التي تتطلب توقيتاً دقيقاً.',
-    firstName: 'الحساب', timezone: 'المنطقة الزمنية', language: 'اللغة', sources: 'المصادر والتحقق',
-    help: 'المساعدة والسلامة', support: 'التواصل مع الدعم', owner: 'لوحة المالك', delete: 'حذف بيانات RxORA', deleteConfirm: 'هل تريد حذف سجلات حسابك من قاعدة بيانات RxORA؟',
-    deleted: 'تم حذف سجلات RxORA الخاصة بحسابك.', back: 'رجوع', loading: 'جارٍ التحميل…', error: 'تعذر تحميل بيانات RxORA.',
-    notice: 'معلومات مساعدة فقط؛ لا يقدم تشخيصاً أو وصف علاج أو رعاية طارئة.', adminTitle: 'لوحة المالك', adminHint: 'إحصائيات إجمالية للنظام فقط، دون عرض محتوى وصفات المستخدمين.'
+    appTag:'افهم كل وصفة طبية.', hello:'وضوح أكثر لفهم كل وصفة.',
+    sub:'مساحة منظمة لفهم الوصفات ومعلومات سلامة الأدوية، مع توضيح حدود كل وظيفة.',
+    home:'الرئيسية', assistant:'المساعد الذكي', scan:'الوصفات', calculator:'حاسبة الجرعات',
+    clinical:'مركز سلامة الأدوية', notifications:'الإشعارات', reminders:'التذكيرات', premium:'الاشتراك',
+    profile:'ملفي الشخصي', admin:'لوحة المالك', services:'الخدمات الطبية',
+    privacyGate:'قبل المتابعة', termsCheck:'أوافق على شروط الاستخدام.',
+    privacyCheck:'قرأت إشعار الخصوصية.', continue:'متابعة', privacy:'الخصوصية', terms:'الشروط', safety:'السلامة الطبية',
+    scanCopy:'اختاري صورة وصفة أو ملف PDF لمعاينته على هذا الجهاز. الرفع الآمن وOCR والتخزين ومطابقة الأدوية غير مرتبطة بعد. لا ترسلي سجلات مرضى حقيقية قبل إطلاق المسار الآمن.',
+    drugCopy:'لم يتم ربط مصدر دوائي مرخّص بعد؛ لذلك فحص التداخلات والبدائل وموانع الاستعمال والأسعار المباشرة غير متاحة حالياً.',
+    reminderCopy:'إرسال التذكيرات غير مفعّل. لا تعتمدي على RxORA للتنبيهات الدوائية الحرجة زمنياً.',
+    disabled:'غير مرتبط حالياً', profileTitle:'الحساب والتفضيلات', support:'التواصل مع الدعم',
+    legalTitle:'مركز الشروط والسلامة', legalHint:'راجعي الوثائق قبل استخدام الميزات المدفوعة أو الصحية.',
+    premiumTitle:'اختاري اشتراك RxORA المناسب', premiumHint:'اختاري مدة الاشتراك وراجعي السعر والتوفر وشروط الخطة قبل المتابعة باستخدام Telegram Stars.',
+    premiumKicker:'عضوية RXORA', choosePlan:'اختاري خطة الاشتراك', selectedPlanLabel:'الخطة المحددة', planAvailability:'حالة التوفر', planTotal:'السعر الإجمالي للخطة', planOptions:'مدد الاشتراك المتاحة',
+    planDetails:'تفاصيل الاشتراك', included:'تفاصيل الخطة', usageLimits:'حدود الاستخدام', usageLimitsUnavailable:'لم تُحدد حصص استخدام دقيقة ضمن إعدادات الخطط الحالية. ستظهر الحدود المؤكدة هنا عند إعدادها.',
+    planTerms:'الشروط والأحكام', privacyDetails:'الخصوصية واستخدام البيانات', medicalDetails:'السلامة الطبية', paymentDetails:'الدفع والإلغاء',
+    planDescriptionUnavailable:'لا يوجد وصف إضافي لهذه الخطة حالياً.', notConfigured:'غير متاحة للشراء', configuredPlan:'متاحة للشراء', starsPaymentInfo:'تُدفع الخدمات الرقمية داخل Telegram باستخدام Telegram Stars. يظهر السعر النهائي أعلاه قبل تأكيد الدفع.',
+
+    pricePending:'سيتم تحديد السعر لاحقاً', stars:'نجمة', duration:'المدة', buy:'المتابعة باستخدام Stars',
+    autoRenew:'تفعيل التجديد التلقائي الشهري', redeem:'لدي كود تفعيل',
+    codePlaceholder:'الصقي كود التفعيل لمرة واحدة هنا', paste:'لصق', activate:'تفعيل',
+    subscription:'الاشتراك الحالي', noSubscription:'لا يوجد اشتراك Premium نشط.', cancelRenewal:'إلغاء التجديد التلقائي',
+    renewalCancelled:'تم إلغاء التجديد التلقائي. يبقى الاشتراك فعالاً حتى نهاية المدة المدفوعة.',
+    expiry:'ينتهي', loading:'جارٍ التحميل…', error:'حدث خطأ. حاولي مرة أخرى.',
+    ownerTitle:'مركز تحكم المالك', ownerHint:'متاح فقط لمعرّف Telegram الموثق للمالك. حساب الدعم لا يمتلك صلاحيات الإدارة.',
+    refresh:'تحديث البيانات', plansTab:'الخطط والأسعار', paymentsTab:'المدفوعات', codesTab:'أكواد التفعيل',
+    emojiTab:'إيموجيات Premium', operationsTab:'نظرة عامة', save:'حفظ التعديلات', issueCode:'إنشاء كود لمرة واحدة',
+    targetId:'Telegram ID للمستفيد', issuePlan:'خطة المنح', codePurpose:'سبب منح الكود', validity:'صلاحية الكود بالساعات', issue:'إنشاء الكود',
+    codeGenerated:'تم إنشاء الكود — انسخيه الآن. لا يتم تخزينه بصيغته المقروءة.', planPrice:'السعر بنجوم Telegram',
+    planEnabled:'تفعيل الخطة', recurring:'السماح بالتجديد التلقائي الشهري', monthly:'شهري', halfYear:'نصف سنوي', annual:'سنوي', custom:'مخصص',
+    paid:'مدفوع', refund:'استرداد Stars', used:'مستخدم', issued:'صادر', active:'نشط',
+    emojiInbox:'أرسلي إيموجيات Premium إلى @RxORAgent من حساب المالك. ستظهر هنا بعد استلامها.',
+    emojiLimit:'يمكن للبوت عرض الإيموجيات المخصصة في رسائله عند توفر صلاحية Telegram المطلوبة. سنحتفظ دائماً برمز بديل عادي.',
+    legalOpen:'فتح الوثيقة الكاملة', back:'رجوع', deleteData:'حذف بياناتي من RxORA',
+    notice:'معلومات مساعدة فقط؛ لا يقدم تشخيصاً أو وصف علاج أو رعاية طارئة.',
+    fullscreen:'ملء الشاشة', on:'مفعّل', off:'غير مفعّل', noNotifications:'لا توجد إشعارات متاحة حالياً.', fullscreenUnsupported:'ميزة ملء الشاشة غير مدعومة في إصدار تيليجرام الحالي.', planNotReady:'هذه الخطة غير جاهزة للبيع بعد.',
+    starsOnly:'بيع الخدمات الرقمية داخل Telegram يجب أن يتم باستخدام Telegram Stars.',
+    supportCode:'أكواد الدعم مخصصة للمنح المجانية أو التجريبية أو التعويضية. ليست وسيلة بديلة للدفع عن الخدمات الرقمية داخل Telegram.',
+    supportCodeCta:'ما عندك كود؟ اضغط هنا لطلب كود دعم', supportCodeCtaHint:'سنجهّز رسالة تتضمن الخطة المحددة ومعرّف حساب Telegram الخاص بك. راجعها ثم أرسلها بنفسك.', supportCodeCtaAction:'التواصل مع الدعم', supportCodeEligibility:'أكواد الدعم مخصصة للمنح المجانية أو التجريبية أو التقديرية أو معالجة مشكلات الخدمة، وليست بديلاً عن دفع الخدمات الرقمية عبر Telegram Stars.',
+    camera:'التقاط صورة', upload:'اختيار من الجهاز', localPreview:'معاينة محلية فقط — لم يتم رفع أي ملف.',
+    remove:'إزالة', clear:'مسح الاختيار', noFiles:'لم يتم اختيار ملفات بعد.',
+    assistantHint:'يجري إعداد محادثة RxORA AI. مزود الذكاء الاصطناعي غير مرتبط حالياً، لذلك لا يتم إرسال الرسائل أو توليد إجابات.',
+    assistantPlaceholder:'سيتم تفعيل المحادثة بعد إعداد المزود',
+    calculatorHint:'حساب رياضي فقط. أدخلي الجرعة الموصوفة مسبقاً من مختص؛ RxORA لا يختار الدواء ولا يوصي بجرعة.',
+    actualWeight:'الوزن المقاس فعلياً (كغم)', doseMode:'نوع الجرعة الموصوفة', perDose:'ملغم/كغم لكل جرعة', perDay:'ملغم/كغم يومياً',
+    doseFactor:'الكمية الموصوفة (ملغم/كغم)', concentration:'تركيز الدواء', strength:'كمية الدواء (ملغم)', volume:'في هذا الحجم (مل)',
+    frequency:'عدد الجرعات يومياً', maxDose:'الحد الأقصى لكل جرعة (ملغم) — اختياري', maxDay:'الحد الأقصى يومياً (ملغم) — اختياري',
+    route:'طريق الإعطاء (للسياق فقط)', oral:'فموي', iv:'وريدي', im:'عضلي', calculation:'الحساب', calculate:'احسبي', doseMg:'الكمية المحسوبة لكل جرعة',
+    doseMl:'الحجم المحسوب لكل جرعة', totalDay:'المجموع المحسوب يومياً', formula:'المعادلة', noCalculation:'أدخلي قيماً موجبة وصحيحة لإجراء الحساب.',
+    maxExceeded:'تم تجاوز الحد الأقصى المدخل. أوقفي الاستخدام وتحققي من حدود الوصفة.', maxNotChecked:'لم يتم إدخال حد أقصى؛ لم يتم فحص الجرعة القصوى.',
+    arithmeticWarning:'هذا تحويل رياضي فقط، ولا يؤكد أن الدواء أو الجرعة أو الطريق أو الفاصل الزمني أو مدة العلاج مناسبة سريرياً.',
+    contextTitle:'سياق المريض (غير مفحوص آلياً)', age:'العمر', ageGroup:'الفئة العمرية للمريض', newborn:'حديث الولادة', infant:'رضيع', child:'طفل', adolescent:'مراهق', adult:'بالغ', elderly:'كبير بالعمر', years:'سنوات', months:'أشهر', pregnancy:'حامل', breastfeeding:'مرضع',
+    kidney:'مرض كلوي', liver:'مرض كبدي', diabetes:'سكري', hypertension:'ارتفاع ضغط الدم', heart:'مرض قلبي / اضطراب نظم', asthma:'ربو', epilepsy:'صرع / اختلاجات', immunocompromised:'ضعف المناعة', allergy:'حساسية دوائية معروفة', otherCondition:'حالة مرضية أخرى مهمة', contextHint:'هذه العلامات لتوضيح الحالة للمختص فقط. لا تتم مطابقتها بعد مع قاعدة موثقة للتداخلات أو موانع الاستعمال.',
+    interactions:'التداخلات الدوائية', alternatives:'الأدوية البديلة', prices:'أسعار الأدوية', warnings:'التحذيرات والاحتياطات',
+    clinicalUnavailable:'غير متاحة إلى أن يتم ربط مصدر دوائي موثوق ومصدر أسعار حسب البلد. لن يتم إنشاء نتيجة تداخل أو بديل أو سعر بالتخمين.',
+    notificationsHint:'لا يوجد مصدر إشعارات مباشر مرتبط حالياً.', notificationsStatus:'مصدر الإشعارات غير مرتبط', notificationsEmptyDetail:'صندوق الوارد فارغ حالياً. ستظهر تحديثات الحساب والخدمة المدعومة هنا بعد ربط مصدر الإشعارات.', notificationsNoSamples:'لا نعرض إشعارات تجريبية أو وهمية.', all:'الكل', unread:'غير المقروء', safetyAlerts:'السلامة', system:'النظام',
+    settingsTitle:'الإعدادات والتنقل', settingsHint:'أديري تفضيلاتك وافتحي جميع أقسام RxORA من مكان واحد.', navigationSection:'التنقل', preferencesSection:'التفضيلات', supportSection:'الدعم والسياسات', noOptionsFound:'لا توجد نتائج', appearance:'المظهر', dark:'داكن', light:'فاتح', black:'أسود', language:'اللغة',
+    timezone:'المنطقة الزمنية', useDeviceTimeZone:'استخدام منطقة الجهاز', timezoneSaved:'تم حفظ المنطقة الزمنية.', preferenceSaved:'تم حفظ التفضيلات.',
+    showTelegramId:'إظهار معرّف Telegram', hideTelegramId:'إخفاء معرّف Telegram', copyTelegramId:'نسخ المعرّف', bootstrapFailed:'تعذر تحميل حساب RxORA. تحققي من الاتصال وحاولي مرة أخرى.', retry:'إعادة المحاولة',
+    fullscreenFailed:'تعذر على Telegram تفعيل ملء الشاشة. يمكنك متابعة استخدام التطبيق بصورة طبيعية.', filesMaxCount:'يمكن اختيار 10 ملفات كحد أقصى.', duplicateFiles:'تم تجاهل الملفات المكررة.', fileTypeUnsupported:'الأنواع المدعومة فقط JPG وPNG وWEBP وPDF.',
+    account:'حساب Telegram', openTelegram:'الدعم عبر Telegram', openWhatsapp:'الدعم عبر WhatsApp',
+    copyCode:'نسخ', fileLimit:'اختاري صوراً أو ملفات PDF. راجعي كل ملف قبل أي رفع مستقبلي.',
+    reminderStatus:'لم يتم إعداد إرسال التذكيرات بعد.', uploadSecure:'يجري إعداد الرفع الآمن.', noPlans:'لا توجد خطط مهيأة بعد.',
   }
 };
 
+function formatDate(unix:number, lang:Lang, timezone?:string) {
+  try {
+    return new Intl.DateTimeFormat(lang === 'ar' ? 'ar' : 'en', {dateStyle:'medium', ...(timezone ? {timeZone:timezone} : {})}).format(new Date(unix * 1000));
+  } catch {
+    return new Intl.DateTimeFormat(lang === 'ar' ? 'ar' : 'en', {dateStyle:'medium'}).format(new Date(unix * 1000));
+  }
+}
+
+function getDeviceTimeZone() {
+  try { return Intl.DateTimeFormat().resolvedOptions().timeZone || 'UTC'; }
+  catch { return 'UTC'; }
+}
+function planName(plan:Plan, lang:Lang) { return lang === 'ar' ? plan.nameAr : plan.nameEn; }
+
+function createLocalPreviewProfile(language: Lang, timezone: string): Profile {
+  return {
+    telegramId: 0, firstName: language === 'ar' ? 'مستخدم تجريبي' : 'Demo User',
+    username: 'local-preview', language, timezone, policyVersion: 'local-preview-only',
+    privacyAcknowledged: true, termsAcknowledged: true, healthProcessingGranted: false,
+    isOwner: false, botUsername: 'RxORAgent', supportUsername: 'Farmosia',
+    supportUrl: 'https://t.me/Farmosia', whatsappNumber: '9647806412684',
+    whatsappUrl: 'https://wa.me/9647806412684', photoUrl: null, botOwnerHasPremium: false,
+    subscription: null
+  };
+}
+
+function createLocalPreviewBilling(): Billing {
+  const unavailable = (slug: string, durationValue: number, durationUnit: 'month' | 'day'): Plan => ({
+    slug, nameEn: slug === 'monthly' ? 'Monthly Preview' : slug === 'half-year' ? 'Half-year Preview' : 'Annual Preview',
+    nameAr: slug === 'monthly' ? 'معاينة شهرية' : slug === 'half-year' ? 'معاينة نصف سنوية' : 'معاينة سنوية',
+    descriptionEn: 'Preview content only. Purchasing is disabled in local demo mode.',
+    descriptionAr: 'محتوى للمعاينة فقط. الشراء معطّل في وضع التجربة المحلية.',
+    durationUnit, durationValue, priceStars: null, active: false, allowRecurring: false, configured: false
+  });
+  return { plans: [unavailable('monthly', 1, 'month'), unavailable('half-year', 6, 'month'), unavailable('annual', 12, 'month')], subscription: null, isOwner: false, pricesPending: true };
+}
+
 export default function App() {
-  const [lang, setLang] = useState<Lang>('en');
-  const [page, setPage] = useState<Page>('home');
-  const [profile, setProfile] = useState<Profile | null>(null);
-  const [privacyChecked, setPrivacyChecked] = useState(false);
-  const [adminStats, setAdminStats] = useState<any>(null);
-  const [loading, setLoading] = useState(true);
-  const [working, setWorking] = useState(false);
-  const [error, setError] = useState('');
-  const [message, setMessage] = useState('');
-  const t = text[lang];
+  const [lang,setLang] = useState<Lang>('en');
+  const [theme,setTheme] = useState<Theme>('dark');
+  const [page,setPage] = useState<Page>('home');
+  const [profile,setProfile] = useState<Profile|null>(null);
+  const [bootstrapError,setBootstrapError] = useState('');
+  const [demoMode,setDemoMode] = useState(false);
+  const [deletionComplete,setDeletionComplete] = useState(false);
+  const [avatarFailed,setAvatarFailed] = useState(false);
+  const [showTelegramId,setShowTelegramId] = useState(false);
+  const [isTelegramFullscreen,setIsTelegramFullscreen] = useState(false);
+  const [billing,setBilling] = useState<Billing|null>(null);
+  const [adminStats,setAdminStats] = useState<AdminOverview|null>(null);
+  const [adminRecords,setAdminRecords] = useState<AdminRecords|null>(null);
+  const [emojiAssets,setEmojiAssets] = useState<EmojiAsset[]>([]);
+  const [selectedPlan,setSelectedPlan] = useState('');
+  const [autoRenew,setAutoRenew] = useState(false);
+  const [privacyChecked,setPrivacyChecked] = useState(false);
+  const [termsChecked,setTermsChecked] = useState(false);
+  const [redeemCode,setRedeemCode] = useState('');
+  const [showRedeem,setShowRedeem] = useState(false);
+  const [targetId,setTargetId] = useState('');
+  const [issuePlanSlug,setIssuePlanSlug] = useState('monthly');
+  const [validHours,setValidHours] = useState('168');
+  const [purpose,setPurpose] = useState('complimentary');
+  const [issuedCode,setIssuedCode] = useState('');
+  const [working,setWorking] = useState(false);
+  const [loading,setLoading] = useState(true);
+  const [error,setError] = useState('');
+  const [notice,setNotice] = useState('');
+  const [ownerTab,setOwnerTab] = useState<'operations'|'plans'|'payments'|'codes'|'emoji'>('operations');
+  const [selectedFiles,setSelectedFiles] = useState<File[]>([]);
+  const [filePreviews,setFilePreviews] = useState<FilePreview[]>([]);
+  const [calculationHistory,setCalculationHistory] = useState<CalculationHistoryEntry[]>([]);
+  const imagePickerRef=useRef<HTMLInputElement>(null);
+  const cameraPickerRef=useRef<HTMLInputElement>(null);
+  const bootstrapStarted=useRef(false);
+
+  const t = copy[lang];
   const rtl = lang === 'ar';
+  const tg = telegramApp();
+  const localPreviewRuntime = isLocalPreviewRuntime(tg);
+  const isOwner = Boolean(profile?.isOwner);
+  // Profile details come from getProfile, which reads Telegram's server-verified initData.
+  // Do not trust initDataUnsafe for account identity or image URLs.
+  const avatarUrl = profile?.photoUrl || '';
+  const showAvatar = Boolean(avatarUrl && !avatarFailed);
+  const SUPPORT_USERNAME = String(profile?.supportUsername || 'Farmosia').replace(/^@/, '');
+  const TELEGRAM_SUPPORT_URL = profile?.supportUrl || `https://t.me/${SUPPORT_USERNAME}`;
+  const WHATSAPP_NUMBER = String(profile?.whatsappNumber || '9647806412684').replace(/\D/g, '');
+  const WHATSAPP_URL = profile?.whatsappUrl || `https://wa.me/${WHATSAPP_NUMBER}`;
+  const deviceTimeZone = getDeviceTimeZone();
+  const timezoneOptions = useMemo(() => {
+    const fallback = [
+      'UTC','Europe/Berlin','Europe/London','Europe/Paris','Europe/Istanbul','Asia/Baghdad','Asia/Riyadh','Asia/Dubai','Asia/Kuwait',
+      'Asia/Amman','Asia/Beirut','Asia/Kolkata','Asia/Karachi','Asia/Dhaka','Asia/Tokyo','Asia/Shanghai','Asia/Singapore',
+      'Australia/Sydney','America/New_York','America/Chicago','America/Denver','America/Los_Angeles','America/Toronto','America/Sao_Paulo'
+    ];
+    let supported = fallback;
+    try {
+      const available = (Intl as unknown as {supportedValuesOf?: (key:'timeZone') => string[]}).supportedValuesOf?.('timeZone');
+      if (Array.isArray(available) && available.length) supported = available;
+    } catch { /* Older Android WebViews may not implement this optional API consistently. */ }
+    return [...new Set([profile?.timezone || 'UTC', deviceTimeZone, ...supported])].sort((a,b)=>a==='UTC'?-1:b==='UTC'?1:a.localeCompare(b));
+  },[profile?.timezone,deviceTimeZone]);
+  useEffect(() => { setAvatarFailed(false); }, [avatarUrl]);
+  const displayName = profile?.firstName || (rtl?'مستخدم Telegram':'Telegram user');
+  const username = profile?.username || '';
+
+  const refreshCore = useCallback(async () => {
+    if (localPreviewRuntime) return;
+    const p = await callEndpoint<Profile>('getProfile');
+    setProfile(p);
+    setLang(p.language === 'ar' ? 'ar' : 'en');
+    localStorage.setItem('rxora.language', p.language === 'ar' ? 'ar' : 'en');
+    const b = await callEndpoint<Billing>('getBillingCatalog');
+    setBilling(b);
+    setSelectedPlan((current) => current || b.plans[0]?.slug || '');
+  }, [localPreviewRuntime]);
+
+  async function saveUserPreference(input:{language?:Lang;timezone?:string}) {
+    if (localPreviewRuntime) {
+      setProfile(current => current ? { ...current, ...(input.language ? { language: input.language, firstName: input.language === 'ar' ? 'مستخدم تجريبي' : 'Demo User' } : {}), ...(input.timezone ? { timezone: input.timezone } : {}) } : current);
+      if (input.language) { setLang(input.language); localStorage.setItem('rxora.language', input.language); setNotice(input.language === 'ar' ? 'تم تغيير اللغة في المعاينة المحلية.' : 'Language changed in local preview.'); }
+      if (input.timezone) setNotice((input.language === 'ar' || (!input.language && lang === 'ar')) ? 'تم تغيير المنطقة الزمنية في المعاينة.' : 'Time zone changed in preview.');
+      return true;
+    }
+    try {
+      const result = await callEndpoint<{ok:boolean;language:Lang;timezone:string}>('savePreferences', input);
+      setProfile(current => current ? {...current, language:result.language, timezone:result.timezone} : current);
+      if (input.language) {
+        setLang(result.language);
+        localStorage.setItem('rxora.language', result.language);
+        setNotice(result.language === 'ar' ? 'تم حفظ اللغة.' : 'Language preference saved.');
+      }
+      if (input.timezone) setNotice((input.language === 'ar' || (!input.language && lang === 'ar')) ? t.timezoneSaved : 'Time zone saved.');
+      return true;
+    } catch (e:any) {
+      setError(e.message || t.error);
+      return false;
+    }
+  }
+
+  function changeLanguage(next:Lang) {
+    if (next === lang) return;
+    void saveUserPreference({language:next});
+  }
+
+  function changeTimeZone(next:string) {
+    if (!next || next === profile?.timezone) return;
+    void saveUserPreference({timezone:next});
+  }
+
+  async function copyMyTelegramId() {
+    if (!profile?.telegramId) return;
+    try {
+      await navigator.clipboard.writeText(String(profile.telegramId));
+      setShowTelegramId(true);
+      setNotice(rtl ? 'تم نسخ معرّف Telegram الخاص بك.' : 'Your Telegram ID was copied.');
+    } catch {
+      setShowTelegramId(true);
+      setNotice(rtl ? `معرّفك: ${profile.telegramId}` : `Your Telegram ID: ${profile.telegramId}`);
+    }
+  }
+
+  function useDeviceTimeZone() {
+    changeTimeZone(deviceTimeZone);
+  }
+
+  async function retryBootstrap() {
+    if (localPreviewRuntime) {
+      const language = localStorage.getItem('rxora.language') === 'ar' ? 'ar' : 'en';
+      setDemoMode(true); setProfile(createLocalPreviewProfile(language, getDeviceTimeZone()));
+      setBilling(createLocalPreviewBilling()); setLang(language); setBootstrapError(''); setLoading(false);
+      return;
+    }
+    setLoading(true);
+    setBootstrapError('');
+    setError('');
+    try { await refreshCore(); }
+    catch (e:any) { setBootstrapError(e.message || t.bootstrapFailed); setError(e.message || t.bootstrapFailed); }
+    finally { setLoading(false); }
+  }
 
   useEffect(() => {
-    window.Telegram?.WebApp?.ready();
-    window.Telegram?.WebApp?.expand();
-    callEndpoint<Profile>('getProfile')
-      .then(p => { setProfile(p); setLang(p.language || 'en'); })
-      .catch(e => setError(e.message || t.error))
+    const savedLang=localStorage.getItem('rxora.language');
+    const savedTheme=localStorage.getItem('rxora.theme');
+    if (savedLang==='ar'||savedLang==='en') setLang(savedLang);
+    if (savedTheme==='dark'||savedTheme==='light'||savedTheme==='black') setTheme(savedTheme);
+  },[]);
+
+  useEffect(() => {
+    document.documentElement.dataset.theme=theme;
+    document.documentElement.lang=lang;
+    document.documentElement.dir=rtl?'rtl':'ltr';
+    localStorage.setItem('rxora.theme',theme);
+    localStorage.setItem('rxora.language',lang);
+    const chrome = theme==='black'
+      ? {header:'#000000',background:'#000000',bottom:'#050505'}
+      : theme==='dark'
+        ? {header:'#071225',background:'#071225',bottom:'#0B1630'}
+        : {header:'#F8FAFC',background:'#F4F8FF',bottom:'#FFFFFF'};
+    tg?.setHeaderColor?.(chrome.header);
+    tg?.setBackgroundColor?.(chrome.background);
+    tg?.setBottomBarColor?.(chrome.bottom);
+  },[theme,lang,rtl,tg]);
+
+  useEffect(() => {
+    if (bootstrapStarted.current) return;
+    bootstrapStarted.current = true;
+    if (localPreviewRuntime) {
+      const language = localStorage.getItem('rxora.language') === 'ar' ? 'ar' : 'en';
+      setDemoMode(true);
+      setProfile(createLocalPreviewProfile(language, getDeviceTimeZone()));
+      const previewBilling = createLocalPreviewBilling();
+      setBilling(previewBilling);
+      setSelectedPlan(previewBilling.plans[0]?.slug || '');
+      setLang(language);
+      setNotice(language === 'ar' ? 'أنت الآن في وضع المعاينة المحلية. لا توجد اتصالات بحسابات أو خدمات حقيقية.' : 'Local preview mode is active. No real account or service is connected.');
+      setLoading(false);
+      return;
+    }
+    tg?.ready();
+    tg?.expand();
+    tg?.enableVerticalSwipes?.();
+    refreshCore()
+      .then(() => setBootstrapError(''))
+      .catch((e:any) => { setBootstrapError(e.message || t.bootstrapFailed); setError(e.message || t.bootstrapFailed); })
       .finally(() => setLoading(false));
-  }, []);
+  },[]);
 
-  async function acceptPrivacy() {
-    if (!privacyChecked) return;
-    setWorking(true); setError('');
+  useEffect(() => {
+    if (!tg?.onEvent) { setIsTelegramFullscreen(Boolean(tg?.isFullscreen)); return; }
+    const onFullscreenChanged = () => setIsTelegramFullscreen(Boolean(tg.isFullscreen));
+    const onFullscreenFailed = () => setNotice(t.fullscreenFailed);
+    tg.onEvent('fullscreenChanged', onFullscreenChanged);
+    tg.onEvent('fullscreenFailed', onFullscreenFailed);
+    onFullscreenChanged();
+    return () => {
+      tg.offEvent?.('fullscreenChanged', onFullscreenChanged);
+      tg.offEvent?.('fullscreenFailed', onFullscreenFailed);
+    };
+  },[tg,lang]);
+
+  useEffect(() => {
+    const next=selectedFiles.map((file,index)=>({file,url:URL.createObjectURL(file),id:`${file.name}-${file.lastModified}-${index}`}));
+    setFilePreviews(next);
+    return ()=>next.forEach(item=>URL.revokeObjectURL(item.url));
+  },[selectedFiles]);
+
+  useEffect(() => {
+    if (!tg?.BackButton) return;
+    const onBack = () => {
+      setPage('home');
+    };
+    if (page !== 'home') { tg.BackButton.show(); tg.BackButton.onClick(onBack); }
+    else tg.BackButton.hide();
+    return () => tg.BackButton?.offClick(onBack);
+  },[page]);
+
+  async function buySelectedPlan() {
+    if (localPreviewRuntime) { setNotice(rtl ? 'الدفع معطّل في المعاينة المحلية.' : 'Payments are disabled in local preview.'); return; }
+    const plan=billing?.plans.find(p=>p.slug===selectedPlan);
+    if(!plan?.active||!plan.configured){setError(t.planNotReady);return;}
+    setWorking(true);setError('');
+    try{
+      const result=await callEndpoint<{invoiceUrl:string}>('createStarsInvoice',{planSlug:plan.slug,autoRenew:autoRenew&&plan.allowRecurring});
+      if(tg?.openInvoice){
+        tg.openInvoice(result.invoiceUrl,(status)=>{
+          if(status==='paid'){
+            tg.HapticFeedback?.notificationOccurred('success');
+            void refreshCore();
+            setNotice(rtl?'تم استلام حالة الدفع، جارٍ تحديث اشتراكك.':'Payment completed. Refreshing your subscription.');
+          }else if(status==='failed') setError(rtl?'تعذر إكمال الدفع.':'Payment was not completed.');
+        });
+      }else tg?.openLink?.(result.invoiceUrl);
+    }catch(e:any){setError(e.message||t.error);}
+    finally{setWorking(false);}
+  }
+
+  useEffect(()=>{
+    const bottom=tg?.MainButton;
+    if(!bottom)return;
+    const plan=billing?.plans.find(p=>p.slug===selectedPlan);
+    const visible=page==='premium'&&Boolean(plan?.active&&plan.configured);
+    const onClick=()=>{void buySelectedPlan();};
+    if(visible&&plan){
+      bottom.setText(rtl?`المتابعة · ${plan.priceStars} نجمة`:`Continue · ${plan.priceStars} Stars`);
+      if(tg?.isVersionAtLeast?.('9.5')&&profile?.botOwnerHasPremium&&profile?.premiumEmojiId)bottom.iconCustomEmojiId=profile.premiumEmojiId;
+      if(tg?.isVersionAtLeast?.('7.10'))bottom.hasShineEffect=true;
+      bottom.show().enable().onClick(onClick);
+    }else bottom.offClick(onClick).hide();
+    return()=>bottom.offClick(onClick).hide();
+  },[page,selectedPlan,billing,autoRenew,lang,profile?.premiumEmojiId]);
+
+  function tap(){tg?.HapticFeedback?.selectionChanged();}
+  function navigate(next:Page){tap();setPage(next);setError('');setNotice('');}
+  function toggleTelegramFullscreen(){
+    if(!tg?.isVersionAtLeast?.('8.0') || (!tg.requestFullscreen && !tg.exitFullscreen)){setNotice(t.fullscreenUnsupported);return;}
+    if(isTelegramFullscreen){tg.exitFullscreen?.();}else{tg.requestFullscreen?.();}
+  }
+  function selectFiles(files:FileList|null){
+    if(!files || files.length === 0)return;
+    const picked=Array.from(files);
+    const maxBytes=20*1024*1024;
+    const allowedByExtension = /\.(jpe?g|png|webp|pdf)$/i;
+    const isAllowed = (file:File) => {
+      const mimeAllowed=['image/jpeg','image/png','image/webp','application/pdf'].includes(file.type);
+      const genericMime = !file.type || file.type === 'application/octet-stream' || file.type === 'binary/octet-stream';
+      return mimeAllowed || (genericMime && allowedByExtension.test(file.name));
+    };
+    const emptyFiles=picked.filter(file=>file.size===0);
+    const overSize=picked.filter(file=>file.size>maxBytes);
+    const supported=picked.filter(file=>file.size>0 && file.size<=maxBytes && isAllowed(file));
+    const unsupported=picked.filter(file=>file.size>0 && file.size<=maxBytes && !isAllowed(file));
+    const signatures=new Set(selectedFiles.map(file=>`${file.name}:${file.size}:${file.lastModified}`));
+    const unique=supported.filter(file=>{
+      const key=`${file.name}:${file.size}:${file.lastModified}`;
+      if(signatures.has(key))return false;
+      signatures.add(key);
+      return true;
+    });
+    const duplicateCount=supported.length-unique.length;
+    const available=Math.max(0,10-selectedFiles.length);
+    const accepted=unique.slice(0,available);
+    const overflow=Math.max(0,unique.length-accepted.length);
+    if(accepted.length){
+      setSelectedFiles(current=>[...current,...accepted]);
+      navigate('scan');
+    }
+    const errors:string[]=[];
+    if(emptyFiles.length)errors.push(rtl?'بعض الملفات فارغة أو تالفة.':'Some files are empty or unreadable.');
+    if(overSize.length)errors.push(rtl?'بعض الملفات أكبر من 20 ميغابايت.':'Some files exceed 20 MB.');
+    if(unsupported.length)errors.push(rtl?t.fileTypeUnsupported:'Unsupported file type.');
+    if(duplicateCount)errors.push(rtl?t.duplicateFiles:'Duplicate files were skipped.');
+    if(overflow)errors.push(rtl?t.filesMaxCount:'The 10-file selection limit was reached.');
+    if(errors.length)setError(errors.join(' '));
+  }
+  function removeFile(id:string){const target=filePreviews.find(x=>x.id===id);if(target)setSelectedFiles(current=>current.filter(f=>f!==target.file));}
+  async function pasteCode(){
+    try{const value=await navigator.clipboard.readText();if(value)setRedeemCode(value.trim());}
+    catch{setNotice(rtl?'تعذر الوصول إلى الحافظة. الصقي الكود يدوياً.':'Clipboard access was unavailable. Paste the code manually.');}
+  }
+  async function savePolicies(){
+    if(!privacyChecked||!termsChecked||!profile)return;
+    if(localPreviewRuntime){setProfile(current=>current?{...current,termsAcknowledged:true,privacyAcknowledged:true}:current);setNotice(rtl?'تم حفظ الإقرار محلياً فقط.':'Acknowledgement saved locally only.');return;}
+    setWorking(true);setError('');
+    try{
+      await callEndpoint('saveConsent',{consentType:'terms_ack',granted:true,policyVersion:profile.policyVersion});
+      await callEndpoint('saveConsent',{consentType:'privacy_ack',granted:true,policyVersion:profile.policyVersion});
+      await refreshCore();setNotice(rtl?'تم حفظ موافقتك على الشروط والخصوصية.':'Your Terms and Privacy acknowledgements have been saved.');
+    }catch(e:any){setError(e.message||t.error);}finally{setWorking(false);}
+  }
+  async function redeem(){
+    if(localPreviewRuntime){setNotice(rtl?'تفعيل الأكواد غير متاح في المعاينة.':'Code redemption is unavailable in preview.');return;}
+    if(!redeemCode.trim())return;
+    setWorking(true);setError('');setNotice('');
+    try{
+      const result=await callEndpoint<{ok:boolean;endsAt:number}>('redeemActivationCode',{code:redeemCode.trim()});
+      setNotice(`${rtl?'تم التفعيل حتى':'Activated until'} ${formatDate(result.endsAt,lang,profile?.timezone)}`);
+      setRedeemCode('');await refreshCore();
+    }catch(e:any){setError(e.message||t.error);}finally{setWorking(false);}
+  }
+  async function cancelAutoRenew(){
+    if(localPreviewRuntime){setNotice(rtl?'إدارة الاشتراكات معطّلة في المعاينة.':'Subscription management is disabled in preview.');return;}
+    const prompt=rtl?'سيتم إيقاف التجديد التلقائي فقط مع بقاء الوصول حتى نهاية المدة المدفوعة. متابعة؟':'Only future automatic renewal will be stopped. Your current paid access remains until expiry. Continue?';
+    const confirmed=tg?.showConfirm?await new Promise<boolean>(resolve=>tg.showConfirm!(prompt,resolve)):confirm(prompt);
+    if(!confirmed)return;
+    setWorking(true);setError('');
+    try{await callEndpoint('cancelMyAutoRenew');setNotice(t.renewalCancelled);await refreshCore();}
+    catch(e:any){setError(e.message||t.error);}finally{setWorking(false);}
+  }
+  async function deleteData(){
+    if(localPreviewRuntime){setNotice(rtl?'لا توجد بيانات حساب حقيقية لحذفها في المعاينة.':'No real account data exists to delete in local preview.');return;}
+    const prompt=rtl?'سيتم معالجة حذف بيانات التطبيق وفق سياسة الاحتفاظ، وقد تبقى سجلات الدفع اللازمة قانونياً. متابعة؟':'Your app data will be processed for deletion under the retention policy. Some legally required payment records may remain. Continue?';
+    const confirmed=tg?.showConfirm?await new Promise<boolean>(resolve=>tg.showConfirm!(prompt,resolve)):confirm(prompt);
+    if(!confirmed)return;
+    setWorking(true);setError('');
+    try{await callEndpoint('deleteMyData');setDeletionComplete(true);setProfile(null);setNotice(rtl?'تم إرسال طلب حذف بيانات التطبيق.':'Application data deletion has been requested.');}
+    catch(e:any){setError(e.message||t.error);}finally{setWorking(false);}
+  }
+  async function refreshOwner(){
+    if(!isOwner)return;setWorking(true);setError('');
+    try{
+      const [stats,records,emojis]=await Promise.all([
+        callEndpoint<AdminOverview>('getAdminOverview'),callEndpoint<AdminRecords>('ownerListSubscriptions'),callEndpoint<EmojiAsset[]>('ownerListEmoji')
+      ]);
+      setAdminStats(stats);setAdminRecords(records);setEmojiAssets(emojis);
+    }catch(e:any){setError(e.message||t.error);}finally{setWorking(false);}
+  }
+  async function updatePlan(plan:Plan,form:HTMLFormElement){
+    const data=new FormData(form);setWorking(true);setError('');
+    try{
+      await callEndpoint('ownerUpsertPlan',{
+        slug:plan.slug,nameEn:String(data.get('nameEn')||plan.nameEn),nameAr:String(data.get('nameAr')||plan.nameAr),
+        descriptionEn:plan.descriptionEn,descriptionAr:plan.descriptionAr,
+        durationUnit:String(data.get('durationUnit')||plan.durationUnit),durationValue:Number(data.get('durationValue')||plan.durationValue),
+        priceStars:data.get('priceStars')===''?null:Number(data.get('priceStars')),
+        active:data.get('active')==='on',allowRecurring:data.get('allowRecurring')==='on',sortOrder:plan.sortOrder??0
+      });
+      await refreshCore();await refreshOwner();setNotice(rtl?'تم تحديث الخطة.':'Plan settings updated.');
+    }catch(e:any){setError(e.message||t.error);}finally{setWorking(false);}
+  }
+  async function issueCode(){
+    setWorking(true);setError('');setIssuedCode('');
+    try{
+      const result=await callEndpoint<{code:string}>('ownerIssueActivationCode',{
+        boundTelegramId:Number(targetId),planSlug:issuePlanSlug,purpose,validHours:Number(validHours),note:'Owner-issued single-use grant'
+      });
+      setIssuedCode(result.code);await refreshOwner();
+    }catch(e:any){setError(e.message||t.error);}finally{setWorking(false);}
+  }
+  async function refundPayment(id:number){
+    const message=rtl?'هل تريد استرداد هذه الدفعة من Telegram Stars؟':'Refund this Telegram Stars payment?';
+    const confirmed=tg?.showConfirm?await new Promise<boolean>(resolve=>tg.showConfirm!(message,resolve)):confirm(message);
+    if(!confirmed)return;setWorking(true);setError('');
+    try{await callEndpoint('ownerRefundStarPayment',{transactionId:id});await refreshOwner();}
+    catch(e:any){setError(e.message||t.error);}finally{setWorking(false);}
+  }
+  async function revokeCode(id:number){
+    const prompt=rtl?'هل تريد إلغاء هذا الكود قبل استخدامه؟':'Revoke this unused activation code?';
+    const confirmed=tg?.showConfirm?await new Promise<boolean>(resolve=>tg.showConfirm!(prompt,resolve)):confirm(prompt);
+    if(!confirmed)return;setWorking(true);setError('');
+    try{await callEndpoint('ownerRevokeActivationCode',{id});await refreshOwner();}
+    catch(e:any){setError(e.message||t.error);}finally{setWorking(false);}
+  }
+  async function toggleEmoji(item:EmojiAsset){
+    setWorking(true);setError('');
+    try{await callEndpoint('ownerUpdateEmoji',{id:item.id,active:!item.active,label:item.label});await refreshOwner();}
+    catch(e:any){setError(e.message||t.error);}finally{setWorking(false);}
+  }
+
+  const pendingGate=Boolean(profile && (!profile.termsAcknowledged || !profile.privacyAcknowledged));
+  const plans=billing?.plans||[];
+  const selected=plans.find(p=>p.slug===selectedPlan);
+  const supportRequestMessage = [
+    rtl ? 'مرحباً، أود الاستفسار عن أهليتي للحصول على كود تفعيل من دعم RxORA.' : 'Hello, I would like to ask about my eligibility for an RxORA support-issued activation code.',
+    `${rtl?'الخطة المحددة':'Selected plan'}: ${selected?planName(selected,lang):'—'}`,
+    `${rtl?'رمز الخطة':'Plan ID'}: ${selected?.slug || '—'}`,
+    `${rtl?'المدة':'Duration'}: ${selected ? `${selected.durationValue} ${selected.durationUnit==='month'?(rtl?'شهر':'month(s)'):(rtl?'يوم':'day(s)')}` : '—'}`,
+    `${rtl?'السعر':'Price'}: ${selected?.priceStars!==null && selected?.priceStars!==undefined ? `${selected.priceStars} ${t.stars}` : t.pricePending}`,
+    `${rtl?'حالة الخطة':'Plan availability'}: ${selected ? (selected.active&&selected.configured?t.configuredPlan:t.notConfigured) : '—'}`,
+    `${rtl?'معرّف Telegram':'Telegram account ID'}: ${localPreviewRuntime ? (rtl?'معاينة محلية — لا يوجد معرّف':'Local preview — no Telegram ID') : (profile?.telegramId ?? '—')}`,
+    `${rtl?'اسم المستخدم':'Username'}: ${profile?.username ? `@${profile.username}` : '—'}`,
+    `${rtl?'الاشتراك الحالي':'Current subscription'}: ${billing?.subscription ? `${billing.subscription.planSlug} (${billing.subscription.status})` : t.noSubscription}`,
+    rtl ? 'أفهم أن أكواد الدعم تخضع للأهلية وليست بديلاً عن الدفع عبر Telegram Stars.' : 'I understand support-issued codes are eligibility-based and are not an alternative to paying with Telegram Stars.'
+  ].join('\n');
+  const supportRequestUrl = (() => {
     try {
-      await callEndpoint('saveConsent', { consentType: 'privacy_ack', granted: true, policyVersion: profile?.policyVersion });
-      await callEndpoint('saveConsent', { consentType: 'terms_ack', granted: true, policyVersion: profile?.policyVersion });
-      // Health-data consent remains a separate, optional consent. It is not
-      // bundled with privacy acknowledgement and is not required while scanning is disabled.
-      setProfile(p => p ? { ...p, privacyAcknowledged: true } : p);
-    } catch (e: any) { setError(e.message || 'Consent could not be saved'); }
-    finally { setWorking(false); }
-  }
-
-  async function loadAdminStats() {
-    setWorking(true); setError('');
-    try { setAdminStats(await callEndpoint('getAdminOverview')); setPage('admin'); }
-    catch (e: any) { setError(e.message || 'Owner dashboard unavailable'); }
-    finally { setWorking(false); }
-  }
-
-  async function deleteData() {
-    if (!confirm(t.deleteConfirm)) return;
-    setWorking(true); setError('');
-    try {
-      await callEndpoint('deleteMyData');
-      setProfile(null);
-      setMessage(t.deleted);
-    } catch (e: any) { setError(e.message || 'Delete request failed'); }
-    finally { setWorking(false); }
-  }
-
-  const navigation = [
-    { id: 'home' as Page, icon: Home, label: t.home },
-    { id: 'scan' as Page, icon: ScanLine, label: t.scanTab },
-    { id: 'drugs' as Page, icon: Pill, label: t.drugTab },
-    { id: 'schedule' as Page, icon: CalendarClock, label: t.scheduleTab },
-    { id: 'profile' as Page, icon: UserRound, label: 'Profile' }
+      const url = new URL(TELEGRAM_SUPPORT_URL);
+      url.searchParams.set('text', supportRequestMessage);
+      return url.toString();
+    } catch {
+      return `https://t.me/${SUPPORT_USERNAME}?text=${encodeURIComponent(supportRequestMessage)}`;
+    }
+  })();
+  const nav=[
+    {id:'home' as Page,icon:House,label:t.home},
+    {id:'assistant' as Page,icon:Bot,label:t.assistant},
+    {id:'scan' as Page,icon:FileText,label:t.scan},
+    {id:'calculator' as Page,icon:Calculator,label:t.calculator}
+  ];
+  const desktopNav=[
+    ...nav,
+    {id:'clinical' as Page,icon:HeartPulse,label:t.clinical},
+    {id:'schedule' as Page,icon:Clock3,label:t.reminders},
+    {id:'notifications' as Page,icon:Bell,label:t.notifications},
+    {id:'premium' as Page,icon:Zap,label:t.premium}
   ];
 
-  if (loading) return <div className="loading-screen"><div className="brand-mark"><Pill /></div><p>{t.loading}</p></div>;
+  if(deletionComplete)return <div className={`loading-screen ${theme} bootstrap-error`}><img src="/brand/rxora-mark.png" alt="RxORA"/><img className="loading-wordmark" src="/brand/rxora-wordmark.png" alt="RxORA"/><p>{rtl?'تم استلام طلب حذف بيانات RxORA.':'Your RxORA data-deletion request has been processed.'}</p><button className="primary-button" onClick={()=>tg?.close?.()}>{rtl?'العودة إلى Telegram':'Return to Telegram'}</button></div>;
+  if(loading)return <div className={`loading-screen ${theme}`}><img src="/brand/rxora-mark.png" alt="RxORA"/><img className="loading-wordmark" src="/brand/rxora-wordmark.png" alt="RxORA"/><p>{t.appTag}</p><span className="loading-dot"/></div>;
+  if(!profile)return <div className={`loading-screen ${theme} bootstrap-error`}><img src="/brand/rxora-mark.png" alt="RxORA"/><img className="loading-wordmark" src="/brand/rxora-wordmark.png" alt="RxORA"/><p>{bootstrapError || t.bootstrapFailed}</p><button className="primary-button" onClick={retryBootstrap}>{t.retry}</button></div>;
 
   return (
-    <div className={`app ${rtl ? 'rtl' : ''}`}>
-      <div className="aurora aurora-one" /><div className="aurora aurora-two" />
+    <div className={`app ${rtl?'rtl':''} ${theme}`}>
+      <div className="aurora aurora-one"/><div className="aurora aurora-two"/>
       <header className="topbar">
-        <div className="brand">
-          <div className="brand-mark"><Pill size={22} /></div>
-          <div><strong>RxORA <span>AI</span></strong><small>INTELLIGENT PRESCRIPTION COMPANION</small></div>
+        <button className={`icon-button menu-trigger ${page==='settings'?'active':''}`} onClick={()=>navigate('settings')} aria-label={t.settingsTitle} aria-current={page==='settings'?'page':undefined}><Settings2 size={20}/></button>
+        <button className="brand" onClick={()=>navigate('home')} aria-label="RxORA home">
+          <img className="brand-mark" src="/brand/rxora-mark.png" alt=""/>
+          <span className="brand-copy"><strong>RxORA <i>AI</i></strong><small>{t.appTag}</small></span>
+        </button>
+        <div className="top-actions">
+          <button className="icon-button notification-trigger" onClick={()=>navigate('notifications')} aria-label={t.notifications}><Bell size={18}/></button>
+          <button className="profile-chip" onClick={()=>navigate('profile')} aria-label={t.profile}>
+            {showAvatar?<img src={avatarUrl} alt="" referrerPolicy="no-referrer" onError={()=>setAvatarFailed(true)}/>:<span className="avatar-fallback"><UserRound size={17}/></span>}
+          </button>
         </div>
-        <button className="icon-button" onClick={() => setLang(rtl ? 'en' : 'ar')} aria-label="Change language"><Languages size={18}/></button>
       </header>
 
-      {error && <div className="alert error">{error}</div>}
-      {message && <div className="alert success">{message}</div>}
+      {demoMode&&<div className="local-demo-banner" role="status"><span className="local-demo-badge">DEMO</span><div><b>{rtl?'وضع المعاينة المحلية':'Local preview mode'}</b><small>{rtl?'بيانات تجريبية فقط. الحساب والدفع والاتصالات بالخادم معطّلة؛ النتائج الحسابية للاختبار وليست توصية علاجية.':'Sample data only. Account, payment and server actions are disabled. Calculations are for testing, not treatment recommendations.'}</small></div></div>}
 
-      {!profile?.privacyAcknowledged ? (
+      {error&&<div className="alert error" role="alert"><AlertTriangle size={17}/><span>{error}</span><button onClick={()=>setError('')} aria-label="Dismiss"><X size={15}/></button></div>}
+      {notice&&<div className="alert success" role="status"><Check size={17}/><span>{notice}</span><button onClick={()=>setNotice('')} aria-label="Dismiss"><X size={15}/></button></div>}
+
+      {pendingGate?(
         <main className="consent-panel glass">
-          <div className="eyebrow"><LockKeyhole size={15}/> RXORA PRIVACY GATE</div>
-          <h1>{t.privacy}</h1>
-          <p>{t.privacyText}</p>
-          <label className="check-row"><input type="checkbox" checked={privacyChecked} onChange={e => setPrivacyChecked(e.target.checked)}/><span>{t.accept}</span></label>
-          <p className="micro-note">Health-data processing requires a separate, feature-specific consent. RxORA will request it only when secure prescription processing is ready.</p>
-          <button className="primary-button" disabled={!privacyChecked || working} onClick={acceptPrivacy}>{working ? t.loading : t.continue}<ChevronRight size={17}/></button>
+          <div className="eyebrow"><LockKeyhole size={15}/> RXORA TRUST CENTER</div>
+          <h1>{t.privacyGate}</h1>
+          <p>{rtl?'قبل استخدام الخدمات، راجعي شروط الاستخدام وإشعار الخصوصية. لن نطلب موافقة معالجة بيانات صحية حتى تصبح ميزة معالجة الوصفات جاهزة ومعلنة بشكل مستقل.':'Before using RxORA, review the Terms and Privacy Notice. Health-data processing consent will be requested separately only when prescription processing is ready.'}</p>
+          <div className="legal-links"><a href={rtl?'/legal/terms-ar.html':'/legal/terms-en.html'} target="_blank" rel="noreferrer"><BookOpen size={16}/>{t.terms}</a><a href={rtl?'/legal/privacy-ar.html':'/legal/privacy-en.html'} target="_blank" rel="noreferrer"><ShieldCheck size={16}/>{t.privacy}</a></div>
+          <label className="check-row"><input type="checkbox" checked={termsChecked} onChange={e=>setTermsChecked(e.target.checked)}/><span>{t.termsCheck}</span></label>
+          <label className="check-row"><input type="checkbox" checked={privacyChecked} onChange={e=>setPrivacyChecked(e.target.checked)}/><span>{t.privacyCheck}</span></label>
+          <p className="micro-note">{rtl?'الموافقة على الشروط والخصوصية لا تعني الموافقة على معالجة الوصفات أو البيانات الصحية.':'Acknowledging Terms and Privacy does not grant consent to process prescription images or health data.'}</p>
+          <button className="primary-button full" disabled={!termsChecked||!privacyChecked||working} onClick={savePolicies}>{working?t.loading:t.continue}<ChevronRight size={17}/></button>
         </main>
-      ) : (
-        <main>
-          {page === 'home' && <>
-            <section className="hero glass">
-              <div className="eyebrow"><Sparkles size={14}/> AI-POWERED MEDICATION COMPANION</div>
-              <h1>{t.welcome}</h1><p>{t.sub}</p>
-              <button className="primary-button" onClick={() => setPage('scan')}><ScanLine size={18}/>{t.scan}<ChevronRight size={16}/></button>
-              <div className="hero-orb"><Pill size={42}/></div>
-            </section>
-            <div className="section-title"><div><small>RXORA SERVICES</small><h2>Workspace</h2></div><Activity size={20}/></div>
-            <div className="service-grid">
-              <button className="service-card glass" onClick={() => setPage('scan')}><span className="service-icon teal"><FileText/></span><b>{t.scan}</b><small>Secure OCR workflow</small><ChevronRight className="card-arrow"/></button>
-              <button className="service-card glass" onClick={() => setPage('drugs')}><span className="service-icon blue"><Pill/></span><b>{t.drugs}</b><small>Verified reference data</small><ChevronRight className="card-arrow"/></button>
-              <button className="service-card glass" onClick={() => setPage('schedule')}><span className="service-icon violet"><Bell/></span><b>{t.schedule}</b><small>Personal reminders</small><ChevronRight className="card-arrow"/></button>
-              <button className="service-card glass" onClick={() => setPage('profile')}><span className="service-icon amber"><ShieldCheck/></span><b>{t.profile}</b><small>Account controls</small><ChevronRight className="card-arrow"/></button>
+      ):(
+        <>
+        <aside className="desktop-sidebar glass" aria-label={rtl?'التنقل الرئيسي':'Primary navigation'}>
+          <button className="desktop-brand" onClick={()=>navigate('home')} aria-label="RxORA home">
+            <img src="/brand/rxora-mark.png" alt=""/>
+            <span><b>RxORA <i>AI</i></b><small>{rtl?'مساحة الرعاية الدوائية':'MEDICATION WORKSPACE'}</small></span>
+          </button>
+          <button className="desktop-profile" onClick={()=>navigate('profile')}>
+            <span className="desktop-avatar">{showAvatar?<img src={avatarUrl} alt="" referrerPolicy="no-referrer" onError={()=>setAvatarFailed(true)}/>:<UserRound size={20}/>}</span>
+            <span><b>{displayName}</b><small>{username?`@${username}`:t.account}</small></span>
+            <ChevronRight size={15}/>
+          </button>
+          <div className="desktop-nav-label">{rtl?'القائمة الرئيسية':'WORKSPACE'}</div>
+          <nav className="desktop-nav">
+            {desktopNav.map(({id,icon:Icon,label})=><button key={id} className={page===id?'active':''} aria-current={page===id?'page':undefined} onClick={()=>navigate(id)}><Icon size={18}/><span>{label}</span>{page===id&&<span className="desktop-nav-indicator"/>}</button>)}
+          </nav>
+          <div className="desktop-sidebar-footer">
+            {billing?.subscription&&<button className="desktop-plan" onClick={()=>navigate('premium')}><BadgeCheck size={17}/><span><b>{rtl?'اشتراك Premium فعال':'Premium active'}</b><small>{billing.subscription.planSlug}</small></span><ChevronRight size={14}/></button>}
+            <div className="desktop-quick-settings">
+              <div className="desktop-select-setting"><span><Sun size={14}/>{t.appearance}</span><InlineDropdown compact ariaLabel={t.appearance} value={theme} options={[{value:'light',label:t.light},{value:'dark',label:t.dark},{value:'black',label:t.black}]} onChange={value=>{setTheme(value as Theme);tap();}}/></div>
+              <div className="desktop-select-setting"><span><Languages size={14}/>{t.language}</span><InlineDropdown compact ariaLabel={t.language} value={lang} options={[{value:'ar',label:'العربية'},{value:'en',label:'English'}]} onChange={value=>changeLanguage(value as Lang)}/></div>
             </div>
+            <button className={`desktop-settings-button ${page==='settings'?'active':''}`} onClick={()=>navigate('settings')} aria-current={page==='settings'?'page':undefined}><Settings2 size={17}/><span>{rtl?'الإعدادات والدعم':'Settings & support'}</span><ChevronRight size={14}/></button>
+            <div className="desktop-support-links"><a href={TELEGRAM_SUPPORT_URL} target="_blank" rel="noreferrer"><TelegramBrandIcon size={15}/>{rtl?'الدعم على Telegram':'Telegram support'}</a><a href={WHATSAPP_URL} target="_blank" rel="noreferrer"><WhatsAppBrandIcon size={15}/>{rtl?'واتساب':'WhatsApp'}</a></div>
+          </div>
+        </aside>
+        <main className="main-content">
+          {page==='home'&&<>
+            <section className="welcome-row dashboard-welcome">
+              <div><small>{rtl?'مرحباً بعودتك':'WELCOME BACK'}</small><h1>{displayName}</h1><p>{t.sub}</p></div>
+              <div className="welcome-avatar">{showAvatar?<img src={avatarUrl} alt="" referrerPolicy="no-referrer" onError={()=>setAvatarFailed(true)}/>:<UserRound size={27}/>}</div>
+            </section>
+            <section className="hero glass dashboard-hero">
+              <div className="hero-copy"><div className="eyebrow"><Sparkles size={14}/> RXORA INTELLIGENCE</div><h2>{t.hello}</h2><p>{rtl?'افتحي الوصفة أو استخدمي الحاسبة الحسابية أو تصفحي مركز سلامة الأدوية.':'Open a prescription, use the arithmetic dose calculator, or explore the medication safety center.'}</p><button className="primary-button" onClick={()=>navigate('scan')}><ScanLine size={17}/>{rtl?'فتح الوصفات':'Open prescriptions'}<ChevronRight size={16}/></button></div>
+              <div className="hero-art"><img src="/brand/rxora-mark.png" alt=""/><span>RxORA AI</span></div>
+            </section>
+            <div className="section-title dashboard-section-title"><div><small>RXORA TOOLS</small><h2>{t.services}</h2></div><Activity size={20}/></div>
+            <div className="service-grid dashboard-service-grid">
+              <button className="service-card glass" onClick={()=>navigate('assistant')}><span className="service-icon blue"><Bot/></span><b>{t.assistant}</b><small>{rtl?'محادثة الذكاء الاصطناعي':'AI conversation interface'}</small><ChevronRight className="card-arrow"/></button>
+              <button className="service-card glass" onClick={()=>navigate('scan')}><span className="service-icon cyan"><FileText/></span><b>{t.scan}</b><small>{rtl?'تصوير ورفع ومعاينة':'Capture, upload and preview'}</small><ChevronRight className="card-arrow"/></button>
+              <button className="service-card glass" onClick={()=>navigate('calculator')}><span className="service-icon violet"><Calculator/></span><b>{t.calculator}</b><small>{rtl?'حساب رياضي للجرعة المدخلة':'Arithmetic conversion only'}</small><ChevronRight className="card-arrow"/></button>
+              <button className="service-card glass" onClick={()=>navigate('clinical')}><span className="service-icon green"><HeartPulse/></span><b>{t.clinical}</b><small>{rtl?'التداخلات والتحذيرات والبدائل':'Interactions, warnings and alternatives'}</small><ChevronRight className="card-arrow"/></button>
+            </div>
+            {billing?.subscription&&<div className="subscription-strip glass"><BadgeCheck/><div><b>{t.subscription}</b><small>{billing.subscription.planSlug} · {t.expiry} {formatDate(billing.subscription.endsAt,lang,profile?.timezone)}</small></div><button onClick={()=>navigate('premium')}>{t.premium}</button></div>}
             <div className="safety-note glass"><ShieldCheck size={18}/><span>{t.notice}</span></div>
           </>}
 
-          {page === 'scan' && <section className="content-panel glass"><div className="eyebrow"><ScanLine size={14}/> PRESCRIPTION READER</div><h1>{t.scan}</h1><p>{t.scanText}</p><div className="disabled-feature"><FileText size={34}/><b>{t.notReady}</b><small>Secure upload gateway · OCR · Human verification</small></div></section>}
-          {page === 'drugs' && <section className="content-panel glass"><div className="eyebrow"><Pill size={14}/> MEDICATION KNOWLEDGE</div><h1>{t.drugs}</h1><p>{t.drugText}</p><div className="disabled-feature"><BookOpen size={34}/><b>{t.notReady}</b><small>Licensed drug data source pending</small></div></section>}
-          {page === 'schedule' && <section className="content-panel glass"><div className="eyebrow"><Clock3 size={14}/> REMINDER CENTER</div><h1>{t.schedule}</h1><p>{t.reminderText}</p><div className="disabled-feature"><Bell size={34}/><b>{t.notReady}</b><small>Scheduler delivery validation pending</small></div></section>}
-          {page === 'profile' && <section className="content-panel glass"><div className="eyebrow"><UserRound size={14}/> ACCOUNT CENTER</div><h1>{t.profile}</h1>
-            <div className="setting-row"><UserRound/><span>{t.firstName}</span><b>{profile?.firstName || 'Telegram user'}</b></div>
-            <div className="setting-row"><Globe2/><span>{t.language}</span><button onClick={() => setLang(rtl ? 'en' : 'ar')}>{t.language}</button></div>
-            <div className="setting-row"><Clock3/><span>{t.timezone}</span><b>{profile?.timezone || 'UTC'}</b></div>
-            <div className="setting-row"><BookOpen/><span>{t.sources}</span><b>Not connected</b></div>
-            <div className="setting-row"><CircleHelp/><span>{t.help}</span><b>/help</b></div>
-            <div className="setting-row"><Globe2/><span>{t.support}</span><a className="support-link" href={profile?.supportUrl || 'https://t.me/Farmosia'} target="_blank" rel="noreferrer">@{profile?.supportUsername || 'Farmosia'}</a></div>
-            {profile?.isOwner && <button className="admin-button" disabled={working} onClick={loadAdminStats}><ShieldCheck size={16}/>{t.owner}</button>}
-            <button className="danger-button" disabled={working} onClick={deleteData}><LockKeyhole size={16}/>{t.delete}</button>
+          {page==='assistant'&&<section className="assistant-shell glass">
+            <div className="assistant-head"><div className="assistant-emblem"><img src="/brand/rxora-mark.png" alt=""/></div><div><div className="eyebrow">RXORA AI</div><h1>{t.assistant}</h1><small className="status-pill pending"><span/>{rtl?'قيد الإعداد':'Setup pending'}</small></div><button className="icon-button" onClick={()=>navigate('clinical')}><ShieldCheck size={18}/></button></div>
+            <div className="assistant-conversation"><div className="assistant-orbit"><img src="/brand/rxora-mark.png" alt=""/></div><h2>{rtl?'مساعدك الدوائي الذكي':'Your medication companion'}</h2><p>{t.assistantHint}</p><div className="suggestion-row"><button disabled>{rtl?'شرح وصفة':'Explain a prescription'}</button><button disabled>{rtl?'فهم مصطلح دوائي':'Explain a drug term'}</button></div></div>
+            <div className="assistant-compose"><button disabled aria-label="Attach"><Plus/></button><input disabled placeholder={t.assistantPlaceholder}/><button disabled className="send-button"><ArrowRight/></button></div>
+            <p className="micro-note centered">{rtl?'لن تظهر إجابة وهمية قبل ربط الخدمة.':'No mock AI replies are shown before the service is connected.'}</p>
           </section>}
-          {page === 'admin' && profile?.isOwner && <section className="content-panel glass"><div className="eyebrow"><ShieldCheck size={14}/> OWNER ONLY</div><h1>{t.adminTitle}</h1><p>{t.adminHint}</p>{adminStats ? <div className="admin-stats">{Object.entries(adminStats).map(([key,value]) => <div className="admin-stat glass" key={key}><small>{key.replace(/([A-Z])/g, ' $1')}</small><strong>{String(value)}</strong></div>)}</div> : <p>{t.loading}</p>}<button className="secondary-button" onClick={() => setPage('profile')}>{t.back}</button></section>}
+
+          {page==='scan'&&<section className="content-panel glass">
+            <div className="eyebrow"><ScanLine size={14}/> PRESCRIPTION INTAKE</div><h1>{t.scan}</h1><p>{t.scanCopy}</p>
+            <div className="upload-zone" onClick={()=>imagePickerRef.current?.click()} role="button" tabIndex={0} onKeyDown={e=>{if(e.key==='Enter'||e.key===' ')imagePickerRef.current?.click();}}><div className="upload-symbol"><Upload size={27}/></div><b>{rtl?'اختاري صور الوصفة أو ملف PDF':'Choose prescription images or PDF'}</b><small>{rtl?'JPG · PNG · WEBP · PDF':'JPG · PNG · WEBP · PDF'}</small><button className="secondary-button" type="button" onClick={e=>{e.stopPropagation();imagePickerRef.current?.click();}}><FolderOpen size={16}/>{t.upload}</button></div>
+            <div className="upload-actions"><button className="secondary-button" onClick={()=>cameraPickerRef.current?.click()}><Camera size={17}/>{t.camera}</button><button className="secondary-button" onClick={()=>imagePickerRef.current?.click()}><FilePlus2 size={17}/>{t.upload}</button></div>
+            <input ref={cameraPickerRef} className="hidden-input" type="file" accept="image/jpeg,image/png,image/webp" capture="environment" onChange={e=>{selectFiles(e.target.files);e.currentTarget.value='';}}/>
+            <input ref={imagePickerRef} className="hidden-input" type="file" accept="image/jpeg,image/png,image/webp,application/pdf,.jpg,.jpeg,.png,.webp,.pdf" multiple onChange={e=>{selectFiles(e.target.files);e.currentTarget.value='';}}/>
+            <div className="upload-list-head"><h3>{rtl?'الملفات المختارة':'Selected files'}</h3>{selectedFiles.length>0&&<button className="text-button" onClick={()=>setSelectedFiles([])}><Trash2 size={14}/>{t.clear}</button>}</div>
+            {filePreviews.length===0?<div className="empty-state"><FileImage size={26}/><b>{t.noFiles}</b><small>{t.fileLimit}</small></div>:<div className="file-list">{filePreviews.map(item=><div className="file-row glass" key={item.id}>{/\.(jpe?g|png|webp)$/i.test(item.file.name)||item.file.type.startsWith('image/')?<img src={item.url} alt="Local image preview"/>:<span className="pdf-thumb"><FileText/></span>}<div><b>{item.file.name}</b><small>{(item.file.size/1024/1024).toFixed(2)} MB · {item.file.type||'File'}</small>{(item.file.type==='application/pdf'||/\.pdf$/i.test(item.file.name))&&<a className="pdf-preview-link" href={item.url} target="_blank" rel="noreferrer">{rtl?'معاينة PDF':'Preview PDF'} <ExternalLink size={12}/></a>}</div><button className="icon-button remove-file" onClick={()=>removeFile(item.id)} aria-label={t.remove}><X size={16}/></button></div>)}</div>}
+            {selectedFiles.length>0&&<div className="notice-box"><ShieldAlert size={16}/>{t.localPreview}</div>}
+          </section>}
+
+          {page==='calculator'&&<MedicalCalculationWorkspace rtl={rtl} theme={theme} history={calculationHistory} onAddHistory={entry=>setCalculationHistory(current=>[entry,...current].slice(0,100))} onClearHistory={()=>setCalculationHistory([])}/> }
+
+          {page==='clinical'&&<section className="content-panel glass">
+            <div className="eyebrow"><Stethoscope size={14}/> MEDICATION SAFETY</div><h1>{t.clinical}</h1><p>{t.drugCopy}</p>
+            <div className="clinical-tools">
+              {[{icon:ArrowLeft,title:t.interactions,detail:rtl?'مراجعة التداخلات بين الأدوية':'Drug–drug interaction screening'},{icon:Pill,title:t.alternatives,detail:rtl?'بدائل المادة الفعالة والتكافؤ':'Therapeutic alternatives and equivalents'},{icon:CreditCard,title:t.prices,detail:rtl?'الأسعار حسب البلد والصيدلية':'Regional and pharmacy-specific pricing'},{icon:ShieldAlert,title:t.warnings,detail:rtl?'الحمل والرضاعة والأطفال والأمراض المزمنة':'Pregnancy, lactation, pediatrics and chronic disease'}].map((item,i)=><div className="clinical-tool glass" key={i}><span><item.icon size={19}/></span><div><b>{item.title}</b><small>{item.detail}</small></div><Clock3 size={16} className="pending-check"/></div>)}
+            </div>
+            <div className="notice-box"><ShieldAlert size={17}/>{t.clinicalUnavailable}</div>
+          </section>}
+
+          {page==='notifications'&&<section className="content-panel glass notification-panel">
+            <div className="notification-heading">
+              <div><div className="eyebrow"><Bell size={14}/> RXORA INBOX</div><h1>{t.notifications}</h1><p>{t.notificationsHint}</p></div>
+              <span className="notification-status" role="status"><span className="notification-status-dot"/>{t.notificationsStatus}</span>
+            </div>
+            <div className="notification-empty-card">
+              <div className="notification-illustration"><Bell size={28}/><span><Sparkles size={14}/></span></div>
+              <div className="notification-empty-copy"><b>{t.noNotifications}</b><p>{t.notificationsEmptyDetail}</p></div>
+            </div>
+            <div className="notification-footnote"><ShieldCheck size={16}/><span>{t.notificationsNoSamples}</span></div>
+          </section>}
+
+          {page==='schedule'&&<section className="content-panel glass"><div className="eyebrow"><Clock3 size={14}/> MEDICATION ORGANIZER</div><h1>{t.reminders}</h1><p>{t.reminderCopy}</p><div className="disabled-feature"><Bell size={34}/><b>{t.disabled}</b><small>{t.reminderStatus}</small></div></section>}
+
+          {page==='settings'&&<section className="content-panel glass settings-panel">
+            <div className="eyebrow"><Settings2 size={14}/> RXORA SETTINGS</div>
+            <h1>{t.settingsTitle}</h1>
+            <p>{t.settingsHint}</p>
+            <div className="settings-account-summary glass">
+              <div className="settings-account-avatar">{showAvatar?<img src={avatarUrl} alt="" referrerPolicy="no-referrer" onError={()=>setAvatarFailed(true)}/>:<UserRound size={25}/>}</div>
+              <div><b>{displayName}</b><small>{username?`@${username}`:t.account}</small></div>
+              <button className="secondary-button" onClick={()=>navigate('profile')}><UserRound size={15}/>{t.profile}</button>
+            </div>
+            <div className="settings-block">
+              <div className="settings-block-heading"><span><CompassIcon/>{t.navigationSection}</span></div>
+              <div className="settings-navigation-list">
+                <button onClick={()=>navigate('premium')}><Zap size={18}/><span>{t.premium}</span><ChevronRight size={16}/></button>
+                <button onClick={()=>navigate('notifications')}><Bell size={18}/><span>{t.notifications}</span><ChevronRight size={16}/></button>
+                <button onClick={()=>navigate('clinical')}><ShieldCheck size={18}/><span>{t.clinical}</span><ChevronRight size={16}/></button>
+                <button onClick={()=>navigate('schedule')}><Clock3 size={18}/><span>{t.reminders}</span><ChevronRight size={16}/></button>
+                <button onClick={()=>navigate('legal')}><BookOpen size={18}/><span>{t.legalTitle}</span><ChevronRight size={16}/></button>
+                {isOwner&&<button onClick={()=>{navigate('admin');void refreshOwner();}}><Settings2 size={18}/><span>{t.admin}</span><ChevronRight size={16}/></button>}
+              </div>
+            </div>
+            <div className="settings-block">
+              <div className="settings-block-heading"><span><SlidersIcon/>{t.preferencesSection}</span></div>
+              <div className="settings-fields">
+                <div className="settings-field"><span><Sun size={16}/>{t.appearance}</span><InlineDropdown ariaLabel={t.appearance} value={theme} options={[{value:'light',label:t.light},{value:'dark',label:t.dark},{value:'black',label:t.black}]} onChange={value=>{setTheme(value as Theme);tap();}}/></div>
+                <div className="settings-field"><span><Languages size={16}/>{t.language}</span><InlineDropdown ariaLabel={t.language} value={lang} options={[{value:'ar',label:'العربية'},{value:'en',label:'English'}]} onChange={value=>changeLanguage(value as Lang)}/></div>
+                <div className="settings-field settings-field-wide"><span><Globe2 size={16}/>{t.timezone}</span><InlineDropdown ariaLabel={t.timezone} value={profile?.timezone||'UTC'} searchable searchPlaceholder={rtl?'ابحثي عن المنطقة الزمنية':'Search time zones'} options={timezoneOptions.map(zone=>({value:zone,label:zone}))} onChange={changeTimeZone} emptyLabel={t.noOptionsFound}/><button className="secondary-button timezone-detect" onClick={useDeviceTimeZone}><Globe2 size={15}/>{t.useDeviceTimeZone} · {deviceTimeZone}</button></div>
+                <button className={`fullscreen-setting ${isTelegramFullscreen?'enabled':''}`} aria-pressed={isTelegramFullscreen} onClick={toggleTelegramFullscreen}><Maximize2 size={17}/><span>{t.fullscreen}</span><b>{isTelegramFullscreen?t.on:t.off}</b></button>
+              </div>
+            </div>
+            <div className="settings-block">
+              <div className="settings-block-heading"><span><ShieldCheck size={17}/>{t.supportSection}</span></div>
+              <div className="support-actions">
+                <a className="support-link" href={TELEGRAM_SUPPORT_URL} target="_blank" rel="noreferrer"><TelegramBrandIcon size={17}/><span>{t.openTelegram}</span><b>@{SUPPORT_USERNAME}</b><ExternalLink size={13}/></a>
+                <a className="support-link" href={WHATSAPP_URL} target="_blank" rel="noreferrer"><WhatsAppBrandIcon size={17}/><span>{t.openWhatsapp}</span><b dir="ltr">+{WHATSAPP_NUMBER}</b><ExternalLink size={13}/></a>
+                <a className="support-link" href={rtl?'/legal/terms-ar.html':'/legal/terms-en.html'} target="_blank" rel="noreferrer"><BookOpen size={17}/><span>{t.terms}</span><ExternalLink size={13}/></a>
+                <a className="support-link" href={rtl?'/legal/privacy-ar.html':'/legal/privacy-en.html'} target="_blank" rel="noreferrer"><LockKeyhole size={17}/><span>{t.privacy}</span><ExternalLink size={13}/></a>
+              </div>
+            </div>
+          </section>}
+
+          {page==='premium'&&<section className="content-panel glass premium-panel">
+            <div className="premium-hero">
+              <div className="premium-brand-mark"><img src="/brand/rxora-mark.png" alt="RxORA"/></div>
+              <div className="eyebrow">{t.premiumKicker}</div>
+              <h1>{t.premiumTitle}</h1>
+              <p>{t.premiumHint}</p>
+            </div>
+
+            {billing?.subscription&&<div className="subscription-strip glass"><BadgeCheck/><div><b>{t.subscription}</b><small>{billing.subscription.planSlug} · {t.expiry} {formatDate(billing.subscription.endsAt,lang,profile?.timezone)}</small></div></div>}
+            {billing?.subscription?.autoRenew&&<button className="danger-button" disabled={working} onClick={cancelAutoRenew}>{t.cancelRenewal}</button>}
+
+            {billing?.pricesPending&&<div className="premium-availability-note"><AlertTriangle size={17}/><span>{rtl?'أسعار الاشتراك غير معتمدة حالياً. لن يتم تفعيل الشراء حتى يحدد المالك السعر ويفعّل الخطة.':'Subscription prices are not configured yet. Purchasing stays disabled until the owner sets a price and activates a plan.'}</span></div>}
+
+            <div className="plan-picker-heading">
+              <div><span className="eyebrow">{t.planOptions}</span><h2>{t.choosePlan}</h2></div>
+              <span className="plan-count">{plans.length}</span>
+            </div>
+            {plans.length>0?<div className="plan-grid" role="group" aria-label={t.choosePlan}>
+              {plans.map(plan=><button type="button" key={plan.slug} aria-pressed={selectedPlan===plan.slug} className={`plan-card glass ${selectedPlan===plan.slug?'selected':''} ${!plan.active||!plan.configured?'unavailable':''}`} onClick={()=>{setSelectedPlan(plan.slug);setAutoRenew(false);tap();}}>
+                <span className="plan-card-top"><b>{planName(plan,lang)}</b>{selectedPlan===plan.slug&&<span className="plan-check"><Check size={14}/></span>}</span>
+                <span className="plan-price">{plan.priceStars!==null?`${plan.priceStars} ${t.stars}`:t.pricePending}</span>
+                <small>{plan.durationValue>0?`${plan.durationValue} ${plan.durationUnit==='month'?(rtl?'شهر':'month(s)'):(rtl?'يوم':'day(s)')}`:t.duration}</small>
+                <span className={`plan-status ${plan.active&&plan.configured?'ready':''}`}>{plan.active&&plan.configured?t.configuredPlan:t.notConfigured}</span>
+              </button>)}
+            </div>:<div className="empty-state"><CreditCard size={26}/><b>{t.noPlans}</b></div>}
+
+            {selected&&<div className="plan-detail-card glass">
+              <div className="plan-detail-heading">
+                <div><span className="eyebrow">{t.selectedPlanLabel}</span><h2>{planName(selected,lang)}</h2><small>{selected.durationValue>0?`${selected.durationValue} ${selected.durationUnit==='month'?(rtl?'شهر':'month(s)'):(rtl?'يوم':'day(s)')}`:t.duration}</small></div>
+                <div className="plan-price-stack"><small>{t.planTotal}</small><strong>{selected.priceStars!==null?`${selected.priceStars} ${t.stars}`:t.pricePending}</strong></div>
+              </div>
+              <div className="plan-detail-facts">
+                <span>{t.duration}<b>{selected.durationValue>0?`${selected.durationValue} ${selected.durationUnit==='month'?(rtl?'شهر':'months'):(rtl?'يوم':'days')}`:'—'}</b></span>
+                <span>{t.planAvailability}<b className={selected.active&&selected.configured?'available-text':'unavailable-text'}>{selected.active&&selected.configured?t.configuredPlan:t.notConfigured}</b></span>
+                <span>{rtl?'التجديد التلقائي':'Auto-renewal'}<b>{selected.allowRecurring&&selected.durationUnit==='month'&&selected.durationValue===1?(rtl?'اختياري':'Optional'):(rtl?'غير متاح':'Not available')}</b></span>
+              </div>
+              <div className="plan-accordion-list">
+                <details className="plan-accordion"><summary><span><Sparkles size={16}/>{t.included}</span><ChevronDown size={16}/></summary><p>{(rtl?selected.descriptionAr:selected.descriptionEn)?.trim()||t.planDescriptionUnavailable}</p></details>
+                <details className="plan-accordion"><summary><span><Activity size={16}/>{t.usageLimits}</span><ChevronDown size={16}/></summary><p>{t.usageLimitsUnavailable}</p></details>
+                <details className="plan-accordion"><summary><span><ShieldCheck size={16}/>{t.planTerms}</span><ChevronDown size={16}/></summary><p><a href={rtl?'/legal/terms-ar.html':'/legal/terms-en.html'} target="_blank" rel="noreferrer">{t.terms}</a> · <a href={rtl?'/legal/subscription-policy-ar.html':'/legal/subscription-policy-en.html'} target="_blank" rel="noreferrer">{rtl?'سياسة الاشتراك':'Subscription policy'}</a></p></details>
+                <details className="plan-accordion"><summary><span><LockKeyhole size={16}/>{t.privacyDetails}</span><ChevronDown size={16}/></summary><p><a href={rtl?'/legal/privacy-ar.html':'/legal/privacy-en.html'} target="_blank" rel="noreferrer">{t.privacy}</a></p></details>
+                <details className="plan-accordion"><summary><span><HeartPulse size={16}/>{t.medicalDetails}</span><ChevronDown size={16}/></summary><p><a href={rtl?'/legal/medical-safety-ar.html':'/legal/medical-safety-en.html'} target="_blank" rel="noreferrer">{t.safety}</a></p></details>
+                <details className="plan-accordion"><summary><span><CreditCard size={16}/>{t.paymentDetails}</span><ChevronDown size={16}/></summary><p>{t.starsPaymentInfo} {t.starsOnly} · <a href={rtl?'/legal/refund-policy-ar.html':'/legal/refund-policy-en.html'} target="_blank" rel="noreferrer">{rtl?'سياسة الاسترداد':'Refund policy'}</a></p></details>
+              </div>
+            </div>}
+
+            {selected?.active&&selected.configured&&selected.allowRecurring&&selected.durationUnit==='month'&&selected.durationValue===1&&<label className="check-row premium-renewal-check"><input type="checkbox" checked={autoRenew} onChange={e=>setAutoRenew(e.target.checked)}/><span>{t.autoRenew}</span></label>}
+
+            {selected&&(!tg?.MainButton||!selected.active||!selected.configured)&&<div className="premium-action-area">
+              <button className="primary-button full premium-buy-button" disabled={!selected.active||!selected.configured||working} onClick={buySelectedPlan}><CreditCard size={18}/>{working?t.loading:(selected.active&&selected.configured?t.buy+(selected.priceStars!==null?` · ${selected.priceStars} ${t.stars}`:''):t.planNotReady)}</button>
+              <p className="micro-note center-note">{t.starsOnly}</p>
+            </div>}
+
+            <div className="redeem-card glass"><button className="accordion-head" aria-expanded={showRedeem} onClick={()=>setShowRedeem(v=>!v)}><span><KeyRoundIcon/>{t.redeem}</span><ChevronDown className={showRedeem?'rotated':''}/></button>{showRedeem&&<><div className="redeem-row"><input value={redeemCode} onChange={e=>setRedeemCode(e.target.value)} placeholder={t.codePlaceholder} autoCapitalize="characters"/><button className="paste-button" onClick={pasteCode}><Clipboard size={15}/>{t.paste}</button></div><button className="primary-button full" disabled={!redeemCode.trim()||working} onClick={redeem}>{working?t.loading:t.activate}</button><p className="micro-note">{t.supportCode}</p></>}</div>
+            <a className="support-code-cta" href={supportRequestUrl} target="_blank" rel="noreferrer">
+              <span className="support-code-cta-icon"><MessageCircle size={19}/></span>
+              <span className="support-code-cta-copy"><b>{t.supportCodeCta}</b><small>{t.supportCodeCtaHint}</small></span>
+              <ArrowUpRight size={17} className="support-code-cta-arrow"/>
+            </a>
+            <p className="support-code-eligibility">{t.supportCodeEligibility}</p>
+            <div className="support-actions"><a className="support-link" href={TELEGRAM_SUPPORT_URL} target="_blank" rel="noreferrer"><TelegramBrandIcon size={17}/>{t.openTelegram}<b>@{SUPPORT_USERNAME}</b><ExternalLink size={14}/></a><a className="support-link" href={WHATSAPP_URL} target="_blank" rel="noreferrer"><WhatsAppBrandIcon size={17}/>{t.openWhatsapp}<b dir="ltr">+{WHATSAPP_NUMBER}</b><ExternalLink size={14}/></a></div>
+          </section>}
+
+          {page==='profile'&&<section className="content-panel glass profile-panel">
+            <div className="profile-heading">
+              <div className="eyebrow"><UserRound size={14}/> ACCOUNT CENTER</div>
+              <h1>{t.profileTitle}</h1>
+            </div>
+            <div className="profile-card profile-id-card glass">
+              <div className="profile-avatar">{showAvatar?<img src={avatarUrl} alt="Telegram profile" referrerPolicy="no-referrer" onError={()=>setAvatarFailed(true)}/>:<UserRound size={29}/>}</div>
+              <div className="profile-identity-copy"><b>{displayName}</b><small>{username?`@${username}`:'Telegram'}</small>{showTelegramId&&!demoMode&&<small className="profile-telegram-id" dir="ltr">ID: {profile?.telegramId}</small>}{demoMode&&<small className="profile-telegram-id">{rtl?'معاينة محلية':'Local preview'}</small>}</div>
+              <span className="profile-verified-mark" aria-label={demoMode ? (rtl?'حساب تجريبي':'Demo account') : 'Telegram account'}><BadgeCheck size={21}/></span>
+              {!demoMode&&<button className="icon-button" onClick={()=>void copyMyTelegramId()} aria-label={t.copyTelegramId} title={t.copyTelegramId}><Copy size={16}/></button>}
+            </div>
+            <div className="profile-preferences">
+              <div className="preference-field"><span>{t.timezone}</span><InlineDropdown ariaLabel={t.timezone} value={profile?.timezone||'UTC'} searchable searchPlaceholder={rtl?'ابحثي عن المنطقة الزمنية':'Search time zones'} options={timezoneOptions.map(zone=>({value:zone,label:zone}))} onChange={changeTimeZone} emptyLabel={t.noOptionsFound}/></div>
+              <button className="secondary-button timezone-detect" onClick={useDeviceTimeZone}><Globe2 size={16}/>{t.useDeviceTimeZone} · {deviceTimeZone}</button>
+            </div>
+            <div className="profile-account-list">
+              <div className="profile-account-row"><Globe2 size={19}/><span>{t.timezone}</span><b>{profile?.timezone||'UTC'}</b></div>
+              <div className="profile-account-row"><BadgeCheck size={19}/><span>{t.subscription}</span><b>{billing?.subscription?billing.subscription.planSlug:'Free'}</b></div>
+            </div>
+            <div className="profile-legal-block">
+              <div className="profile-block-label">{rtl?'المعلومات والسياسات':'INFORMATION & POLICIES'}</div>
+              <div className="profile-legal-links">
+                <a href={rtl?'/legal/terms-ar.html':'/legal/terms-en.html'} target="_blank" rel="noreferrer"><BookOpen size={15}/>{t.terms}<ExternalLink size={12}/></a>
+                <a href={rtl?'/legal/privacy-ar.html':'/legal/privacy-en.html'} target="_blank" rel="noreferrer"><LockKeyhole size={15}/>{t.privacy}<ExternalLink size={12}/></a>
+                <a href={rtl?'/legal/medical-safety-ar.html':'/legal/medical-safety-en.html'} target="_blank" rel="noreferrer"><ShieldCheck size={15}/>{t.safety}<ExternalLink size={12}/></a>
+              </div>
+            </div>
+            <div className="profile-support-block">
+              <div className="profile-block-label">{rtl?'الدعم والمساعدة':'SUPPORT'}</div>
+              <div className="support-actions">
+                <a className="support-link" href={TELEGRAM_SUPPORT_URL} target="_blank" rel="noreferrer"><TelegramBrandIcon size={17}/><span>{rtl?'الدعم عبر Telegram':'Telegram support'}</span><b>@{SUPPORT_USERNAME}</b><ExternalLink size={13}/></a>
+                <a className="support-link" href={WHATSAPP_URL} target="_blank" rel="noreferrer"><WhatsAppBrandIcon size={17}/><span>{t.openWhatsapp}</span><b dir="ltr">+{WHATSAPP_NUMBER}</b><ExternalLink size={13}/></a>
+              </div>
+            </div>
+            <div className="profile-account-actions">
+              {isOwner&&<button className="admin-button" onClick={()=>{navigate('admin');void refreshOwner();}}><ShieldCheck size={16}/>{t.admin}</button>}
+              <button className="danger-button profile-delete-button" disabled={working} onClick={deleteData}><LockKeyhole size={16}/>{t.deleteData}</button>
+            </div>
+          </section>}
+
+          {page==='legal'&&<section className="content-panel glass"><div className="eyebrow"><ShieldCheck size={14}/> TRUST CENTER</div><h1>{t.legalTitle}</h1><p>{t.legalHint}</p><div className="legal-list"><a href={rtl?'/legal/terms-ar.html':'/legal/terms-en.html'} target="_blank" rel="noreferrer"><BookOpen/>{t.terms}<ArrowUpRight/></a><a href={rtl?'/legal/privacy-ar.html':'/legal/privacy-en.html'} target="_blank" rel="noreferrer"><LockKeyhole/>{t.privacy}<ArrowUpRight/></a><a href={rtl?'/legal/medical-safety-ar.html':'/legal/medical-safety-en.html'} target="_blank" rel="noreferrer"><ShieldCheck/>{t.safety}<ArrowUpRight/></a><a href="https://core.telegram.org/bots/payments-stars" target="_blank" rel="noreferrer"><CreditCard/>Telegram Stars payments<ArrowUpRight/></a></div></section>}
+
+          {page==='admin'&&isOwner&&<section className="content-panel glass owner-panel">
+            <div className="eyebrow"><ShieldCheck size={14}/> OWNER ONLY</div><h1>{t.ownerTitle}</h1><p>{t.ownerHint}</p>
+            <div className="owner-tabs">{(['operations','plans','payments','codes','emoji'] as const).map(tab=><button className={ownerTab===tab?'active':''} key={tab} onClick={()=>{setOwnerTab(tab);void refreshOwner();}}>{t[tab==='operations'?'operationsTab':tab==='plans'?'plansTab':tab==='payments'?'paymentsTab':tab==='codes'?'codesTab':'emojiTab']}</button>)}</div>
+            <button className="refresh-button" disabled={working} onClick={refreshOwner}><Activity size={15}/>{t.refresh}</button>
+            {ownerTab==='operations'&&<div className="admin-stats">{Object.entries(adminStats||{}).map(([key,value])=><div className="admin-stat glass" key={key}><small>{key.replace(/([A-Z])/g,' $1')}</small><strong>{String(value)}</strong></div>)}</div>}
+            {ownerTab==='plans'&&<div className="admin-plan-list">{(adminRecords?.plans||plans).map(plan=><form className="admin-plan glass" key={plan.slug} onSubmit={e=>{e.preventDefault();void updatePlan(plan,e.currentTarget);}}><b>{planName(plan,lang)} <small>({plan.slug})</small></b><label>{t.planPrice}<input name="priceStars" type="number" min="1" max="10000" defaultValue={plan.priceStars??''} placeholder="TBD"/></label><label>{t.duration}<input name="durationValue" type="number" min="1" max="1200" defaultValue={plan.durationValue||''}/></label>{plan.slug==='custom'&&<div className="admin-dropdown-field"><span>{rtl?'وحدة المدة':'Duration unit'}</span><InlineDropdown name="durationUnit" ariaLabel={rtl?'وحدة المدة':'Duration unit'} defaultValue={plan.durationUnit} options={[{value:'day',label:rtl?'أيام':'Days'},{value:'month',label:rtl?'أشهر':'Months'}]}/></div>}<label className="toggle"><input name="active" type="checkbox" defaultChecked={plan.active}/>{t.planEnabled}</label>{plan.durationUnit==='month'&&plan.durationValue===1&&<label className="toggle"><input name="allowRecurring" type="checkbox" defaultChecked={plan.allowRecurring}/>{t.recurring}</label>}<button className="secondary-button" type="submit" disabled={working}>{t.save}</button></form>)}</div>}
+            {ownerTab==='payments'&&<div className="admin-table">{(adminRecords?.payments||[]).map(payment=><div className="admin-record glass" key={payment.id}><div><b>#{payment.id} · {payment.amountStars} XTR</b><small>User {payment.tgId} · {payment.planSlug} · {payment.status}</small></div>{payment.status==='paid'&&payment.telegramChargeId&&<button className="danger-small" disabled={working} onClick={()=>void refundPayment(payment.id)}>{t.refund}</button>}</div>)}</div>}
+            {ownerTab==='codes'&&<div className="code-admin glass"><h3>{t.issueCode}</h3><label>{t.targetId}<input value={targetId} onChange={e=>setTargetId(e.target.value)} inputMode="numeric" placeholder="Telegram user ID"/></label><div className="admin-dropdown-field"><span>{t.issuePlan}</span><InlineDropdown ariaLabel={t.issuePlan} value={issuePlanSlug} options={(adminRecords?.plans||plans).map(plan=>({value:plan.slug,label:`${planName(plan,lang)} (${plan.durationValue||'—'} ${plan.durationUnit})`}))} onChange={setIssuePlanSlug}/></div><div className="admin-dropdown-field"><span>{t.codePurpose}</span><InlineDropdown ariaLabel={t.codePurpose} value={purpose} options={[{value:'complimentary',label:rtl?'مجاني':'Complimentary'},{value:'beta_access',label:rtl?'وصول تجريبي':'Beta access'},{value:'goodwill',label:rtl?'مجاملة':'Goodwill'},{value:'service_recovery',label:rtl?'معالجة مشكلة خدمة':'Service recovery'},{value:'internal_test',label:rtl?'اختبار داخلي':'Internal test'}]} onChange={setPurpose}/></div><label>{t.validity}<input type="number" min="1" max="8760" value={validHours} onChange={e=>setValidHours(e.target.value)}/></label><button className="primary-button" disabled={!targetId||working} onClick={issueCode}>{t.issue}</button>{issuedCode&&<div className="issued-code"><b>{issuedCode}</b><button onClick={()=>navigator.clipboard?.writeText(issuedCode)}><Copy size={15}/>{t.copyCode}</button><small>{t.codeGenerated}</small></div>}<p className="micro-note">{t.supportCode}</p><div className="admin-table">{(adminRecords?.activationCodes||[]).map(code=><div className="admin-record glass" key={code.id}><div><b>#{code.id} · {code.planSlug} · {code.status}</b><small>Telegram {code.boundTelegramId} · {code.purpose} · expires {formatDate(code.expiresAt,lang,profile?.timezone)}</small></div>{code.status==='issued'&&<button className="danger-small" disabled={working} onClick={()=>void revokeCode(code.id)}>Revoke</button>}</div>)}</div></div>}
+            {ownerTab==='emoji'&&<div className="emoji-admin"><p>{t.emojiInbox}</p><p className="micro-note">{t.emojiLimit}</p>{emojiAssets.map(item=><div className="admin-record glass" key={item.id}><div><b>{item.fallbackEmoji} · {item.label}</b><small>{item.customEmojiId}</small></div><button className="secondary-button" onClick={()=>void toggleEmoji(item)}>{item.active?'Disable':'Enable'}</button></div>)}</div>}
+          </section>}
         </main>
+        </>
       )}
 
-      <footer className="bottom-nav glass">
-        {navigation.map(({id, icon: Icon, label}) => <button key={id} className={page === id ? 'active' : ''} onClick={() => {setPage(id); setError(''); setMessage('');}}><Icon size={19}/><small>{label}</small></button>)}
-      </footer>
+      {!pendingGate&&<>
+        <footer className="bottom-nav glass">
+          {nav.map(({id,icon:Icon,label})=><button key={id} className={page===id?'active':''} aria-current={page===id?'page':undefined} onClick={()=>navigate(id)}>{id==='assistant'?<span className="nav-ai-mark"><img src="/brand/rxora-mark.png" alt=""/></span>:<Icon size={19}/>}<small>{label}</small></button>)}
+          <button className="add-nav-button" onClick={()=>navigate('scan')} aria-label={t.scan} title={t.scan}><Plus size={27}/></button>
+        </footer>
+
+      </>}
+
+
     </div>
   );
 }
+
+
+
+type InlineDropdownOption = { value: string; label: string };
+type DropdownPosition = { top:number; left:number; width:number; maxHeight:number; placement:'above'|'below' };
+function InlineDropdown({
+  value, defaultValue, options, onChange, ariaLabel, searchable=false, searchPlaceholder='Search…',
+  compact=false, name, emptyLabel='No options found'
+}:{
+  value?:string; defaultValue?:string; options:InlineDropdownOption[]; onChange?:(value:string)=>void; ariaLabel:string;
+  searchable?:boolean; searchPlaceholder?:string; compact?:boolean; name?:string; emptyLabel?:string;
+}) {
+  const controlId = useId();
+  const wrapperRef = useRef<HTMLDivElement>(null);
+  const triggerRef = useRef<HTMLButtonElement>(null);
+  const optionsRef = useRef<HTMLDivElement>(null);
+  const [expanded,setExpanded] = useState(false);
+  const [query,setQuery] = useState('');
+  const [position,setPosition] = useState<DropdownPosition|null>(null);
+  const [internalValue,setInternalValue] = useState(defaultValue || options[0]?.value || '');
+  const currentValue = value ?? internalValue;
+  const selected = options.find(option=>option.value===currentValue);
+  const filtered = searchable && query.trim()
+    ? options.filter(option=>option.label.toLocaleLowerCase().includes(query.trim().toLocaleLowerCase()))
+    : options;
+  const listId = `inline-options-${controlId.replace(/[^a-z0-9]+/gi,'')}`;
+
+  useEffect(()=>{
+    if(!expanded){setPosition(null);return;}
+    const updatePosition=()=>{
+      const rect=triggerRef.current?.getBoundingClientRect();
+      if(!rect)return;
+      const margin=12;
+      const desiredMax=Math.min(compact?220:290,Math.floor(window.innerHeight*.44));
+      const availableBelow=Math.max(0,window.innerHeight-rect.bottom-margin-8);
+      const availableAbove=Math.max(0,rect.top-margin-8);
+      const placement:DropdownPosition['placement'] =
+        availableBelow<Math.min(desiredMax,150)&&availableAbove>availableBelow?'above':'below';
+      const available=placement==='above'?availableAbove:availableBelow;
+      const maxHeight=Math.max(90,Math.min(desiredMax,available||desiredMax));
+      const width=Math.min(rect.width,window.innerWidth-margin*2);
+      const left=Math.max(margin,Math.min(rect.left,window.innerWidth-width-margin));
+      const top=placement==='above'
+        ? Math.max(margin,rect.top-8-maxHeight)
+        : Math.min(window.innerHeight-margin-maxHeight,rect.bottom+8);
+      setPosition({top,left,width,maxHeight,placement});
+    };
+    updatePosition();
+    const onOutsidePointer=(event:PointerEvent)=>{
+      const target=event.target as Node;
+      if(!wrapperRef.current?.contains(target)&&!optionsRef.current?.contains(target)){
+        setExpanded(false);
+        setQuery('');
+      }
+    };
+    const onKeyDown=(event:KeyboardEvent)=>{
+      if(event.key==='Escape'){
+        setExpanded(false);
+        setQuery('');
+        triggerRef.current?.focus();
+      }
+    };
+    window.addEventListener('resize',updatePosition);
+    window.addEventListener('scroll',updatePosition,true);
+    document.addEventListener('pointerdown',onOutsidePointer);
+    document.addEventListener('keydown',onKeyDown);
+    return()=>{
+      window.removeEventListener('resize',updatePosition);
+      window.removeEventListener('scroll',updatePosition,true);
+      document.removeEventListener('pointerdown',onOutsidePointer);
+      document.removeEventListener('keydown',onKeyDown);
+    };
+  },[expanded,compact]);
+
+  useEffect(()=>{
+    if(!expanded||!position||position.placement!=='above')return;
+    const triggerRect=triggerRef.current?.getBoundingClientRect();
+    const menuRect=optionsRef.current?.getBoundingClientRect();
+    if(!triggerRect||!menuRect)return;
+    const measuredTop=Math.max(12,triggerRect.top-8-menuRect.height);
+    if(Math.abs(measuredTop-position.top)>1){
+      setPosition(current=>current?{...current,top:measuredTop}:current);
+    }
+  },[expanded,position,filtered.length,searchable]);
+
+  const portalTarget = wrapperRef.current?.closest('.app');
+  const menu = expanded&&position&&portalTarget ? createPortal(
+    <div
+      ref={optionsRef}
+      className={`inline-dropdown-options floating-dropdown-options ${position.placement==='above'?'opens-above':'opens-below'}`}
+      id={listId}
+      role="listbox"
+      aria-label={ariaLabel}
+      style={{top:position.top,left:position.left,width:position.width,maxHeight:position.maxHeight}}
+    >
+      {searchable&&<input
+        className="inline-dropdown-search"
+        type="search"
+        value={query}
+        onChange={event=>setQuery(event.target.value)}
+        placeholder={searchPlaceholder}
+        aria-label={searchPlaceholder}
+      />}
+      {filtered.length>0?filtered.map(option=><button
+        key={option.value}
+        type="button"
+        role="option"
+        aria-selected={currentValue===option.value}
+        className={`inline-dropdown-option ${currentValue===option.value?'selected':''}`}
+        onClick={()=>{if(onChange)onChange(option.value);else setInternalValue(option.value);setExpanded(false);setQuery('');triggerRef.current?.focus();}}
+      >
+        <span>{option.label}</span>
+        {currentValue===option.value&&<Check size={15}/>}
+      </button>):<div className="inline-dropdown-empty">{emptyLabel}</div>}
+    </div>,
+    portalTarget
+  ) : null;
+
+  return <>
+    <div ref={wrapperRef} className={`inline-dropdown ${compact?'compact':''}`}>
+      <button
+        ref={triggerRef}
+        type="button"
+        className={`inline-dropdown-trigger ${expanded?'expanded':''}`}
+        aria-label={ariaLabel}
+        aria-haspopup="listbox"
+        aria-expanded={expanded}
+        aria-controls={expanded?listId:undefined}
+        onClick={()=>{setExpanded(open=>!open);setQuery('');}}
+      >
+        <span>{selected?.label || '—'}</span>
+        <ChevronDown size={16} aria-hidden="true"/>
+      </button>
+      {name&&<input type="hidden" name={name} value={currentValue}/>}
+    </div>
+    {menu}
+  </>;
+}
+
+function CompassIcon(){return <Globe2 size={17}/>;}
+function SlidersIcon(){return <Settings2 size={17}/>;}
+
+function TelegramBrandIcon({size=17}:{size?:number}) {
+  return <svg width={size} height={size} viewBox="0 0 24 24" role="img" aria-label="Telegram" focusable="false">
+    <path fill="currentColor" d="M21.7 4.1 18.6 19c-.23 1.05-.85 1.31-1.72.82l-4.76-3.51-2.3 2.22c-.25.25-.46.46-.94.46l.34-4.85 8.83-7.98c.38-.34-.08-.53-.59-.19L6.54 12.94l-4.63-1.45c-1.01-.32-1.03-1.01.21-1.5L20.2 2.92c.84-.31 1.58.2 1.3 1.18Z"/>
+  </svg>;
+}
+function WhatsAppBrandIcon({size=17}:{size?:number}) {
+  return <svg width={size} height={size} viewBox="0 0 24 24" role="img" aria-label="WhatsApp" focusable="false">
+    <path fill="currentColor" d="M20.52 3.48A11.82 11.82 0 0 0 12.1 0C5.56 0 .24 5.31.23 11.85c0 2.09.55 4.13 1.6 5.93L.13 24l6.37-1.67a11.9 11.9 0 0 0 5.6 1.42h.01c6.54 0 11.86-5.32 11.87-11.86a11.8 11.8 0 0 0-3.46-8.41ZM12.1 21.74a9.87 9.87 0 0 1-5.03-1.38l-.36-.21-3.78.99 1.01-3.69-.24-.38a9.84 9.84 0 0 1-1.51-5.22c0-5.47 4.45-9.92 9.92-9.92a9.86 9.86 0 0 1 7.02 2.91 9.86 9.86 0 0 1 2.9 7.03c0 5.47-4.45 9.92-9.93 9.92Zm5.45-7.43c-.3-.15-1.77-.87-2.04-.97-.28-.1-.48-.15-.68.15-.2.3-.78.97-.96 1.17-.18.2-.35.22-.65.07-.3-.15-1.26-.46-2.4-1.47-.89-.79-1.49-1.77-1.67-2.07-.17-.3-.02-.46.13-.61.13-.13.3-.35.45-.53.15-.18.2-.3.3-.5.1-.2.05-.38-.03-.53-.08-.15-.68-1.63-.93-2.23-.24-.58-.49-.5-.68-.51h-.58c-.2 0-.53.08-.81.38-.28.3-1.06 1.03-1.06 2.51s1.09 2.91 1.24 3.11c.15.2 2.14 3.27 5.18 4.59.72.31 1.28.5 1.72.64.72.23 1.37.2 1.89.12.58-.09 1.77-.73 2.02-1.43.25-.71.25-1.31.18-1.43-.08-.13-.28-.2-.58-.35Z"/>
+  </svg>;
+}
+
+function KeyRoundIcon(){return <LockKeyhole size={18}/>;}
+
+
+function GaugeIcon(){return <Activity size={16}/>;}

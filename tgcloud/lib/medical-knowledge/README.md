@@ -1,0 +1,56 @@
+# RxORA Medical Knowledge Layer
+
+This is the single source-of-truth module for future server-side medication knowledge consumers. It lives under `tgcloud/lib/` so bot handlers, prescription-processing services and future medication endpoints can import the same contracts without duplicating clinical rules in the Mini App.
+
+## Files
+
+- `source-registry.js`: source provenance, jurisdictions, access / reuse status and limitations.
+- `contracts.js`: normalized query, medication-record validation, source/evidence gates, price validation and shared AI/OCR/calculation envelope.
+- `index.js`: stable module exports.
+- `import-pipeline.js`: preview-only local batch validation; never writes to the catalogue or database.
+- `adapters/rxnorm-cpc.js`: RxNorm CPC identity parser for RXNCONSO, RXNREL and RXNSAT; it preserves raw relationship edges and U.S.-only identifiers.
+- `adapters/openfda-spl.js`: narrow openFDA SPL identity metadata normalizer.
+- `medications.catalog.json`: intentionally empty initial catalogue; no medicine facts have been imported.
+- `medication-record.schema.json`: proposed medication/product/fact schema.
+- `price-observation.schema.json`: Iraqi price observation schema with explicit price type.
+
+## Important current state
+
+- This module is a contract and source registry, not a connected live drug database.
+- The catalogue is empty by design.
+- No clinical source currently has `clinicalUseEligible: true`.
+- The import pipeline is preview-only. It validates source, version, jurisdiction, locator and artifact hash format; it never commits or persists records.
+- Current identity adapters are US-only reference vocabularies and must never be treated as Iraqi product registration or Iraqi clinical guidance.
+- Price imports from GUDEA / KIMADIA are blocked until written reuse / integration permission is documented.
+- Clinical-fact imports are blocked until a source is explicitly approved for Iraq-specific clinical decision support and pharmacist review is recorded.
+- Source references and licences must be resolved before import.
+- Clinical facts require an approved reviewer record and exact population / jurisdiction scope.
+- It does not modify `tgcloud/schema.js` and does not create database migrations.
+
+## Future consumers
+
+- AI assistant: retrieve only source-backed, approved facts; include source/version/locator in model context.
+- Prescription extraction: resolve names and products as candidates; never invent unreadable strength, frequency or route.
+- Dose calculation: provide a confirmed product concentration / unit as input context; arithmetic remains in `calculations.js`.
+- Drug safety: evaluate only the exact domain and patient/product scope supported by an approved evidence record.
+- Pricing: distinguish patient retail price from procurement award, tender offer and pharmacy observation.
+
+## RxNorm CPC download and preview
+
+Use `bash scripts/download-rxnorm-cpc.sh` in Termux to download the NLM Current Prescribable Content release dated 2026-12-07, verify its published MD5, extract the three RRF files, build a provenance-preserving batch, and preview it. The download script stores source files outside the repository by default. See `docs/PHASE3-RXNORM-CPC-GUIDE.md`.
+
+The CPC subset is U.S.-market focused. Imported records remain `jurisdiction: US`, `foreign-reference-only`, and `clinicalStatus: unavailable`; they are not evidence of Iraqi registration, local price, dosing or interactions.
+
+## Uploaded PDF references
+
+See `docs/PHASE3-UPLOADED-SOURCES-REVIEW.md` for the actual identity, scope and reuse review of the four uploaded PDFs. Source attribution and restrictions remain in the internal source registry.
+
+## Local import preview
+
+Run `node scripts/medical-knowledge-import-preview.js path/to/batch.json` to validate a normalized local batch. See `docs/PHASE3-MEDICAL-IMPORT-PIPELINE.md`. The command prints a preview only; it does not fetch remote data, change JSON catalogues, or write to a database.
+
+Do not import this module into the Mini App bundle with licensed source data or API keys. Client UI should later call a server-side, authenticated read endpoint.
+
+## RxNorm CPC parser quality gate
+
+The CPC parser handles both CUI-to-CUI and AUI-to-AUI RXNREL rows. For AUI endpoints, it resolves RXAUI values through the RXNCONSO RXAUI-to-RXCUI index and preserves the original identifiers, endpoint types, relationship code, RELA, source vocabulary and NLM direction (`RXCUI2_TO_RXCUI1`). Unresolved or ambiguous AUIs are counted separately from structurally malformed rows. It also retains `RXN_AVAILABLE_STRENGTH` and `RXTERM_FORM` as identity/UI metadata only; these are not clinical dose facts. The import preview blocks a non-empty relationship source if zero edges were retained; inspect builder diagnostics before attempting to stage the batch.

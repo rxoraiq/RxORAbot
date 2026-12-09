@@ -1,0 +1,89 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://rxora.local/schemas/medication-record-1.0.0.json",
+  "title": "RxORA Medication Record",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["id", "genericName", "names", "ingredients", "products", "facts"],
+  "properties": {
+    "id": { "type": "string", "minLength": 1 },
+    "genericName": { "type": "string", "minLength": 1 },
+    "names": { "type": "array", "minItems": 1, "items": { "type": "string", "minLength": 1 } },
+    "ingredients": { "type": "array", "minItems": 1, "items": { "type": "string", "minLength": 1 } },
+    "synonyms": { "type": "array", "items": { "type": "string" } },
+    "atcCode": { "type": ["string", "null"] },
+    "identifiers": { "type": "array", "items": { "type": "object", "required": ["system", "value"], "properties": { "system": { "type": "string" }, "value": { "type": "string" }, "jurisdiction": { "type": ["string", "null"] } } } },
+    "products": { "type": "array", "items": { "$ref": "#/$defs/product" } },
+    "facts": { "type": "array", "items": { "$ref": "#/$defs/fact" } }
+  },
+  "$defs": {
+    "product": {
+      "type": "object",
+      "required": ["id", "jurisdiction", "dosageForm", "strength", "routes"],
+      "properties": {
+        "id": { "type": "string" },
+        "brandName": { "type": ["string", "null"] },
+        "manufacturer": { "type": ["string", "null"] },
+        "jurisdiction": { "type": "string" },
+        "registrationStatus": { "enum": ["registered", "unregistered", "unknown", "withdrawn"] },
+        "registrationNumber": { "type": ["string", "null"] },
+        "dosageForm": { "type": "string" },
+        "strength": { "$ref": "#/$defs/strength" },
+        "concentration": { "oneOf": [{ "$ref": "#/$defs/strength" }, { "type": "null" }] },
+        "routes": { "type": "array", "items": { "type": "string" } },
+        "packSize": { "type": ["string", "null"] },
+        "productIdentifiers": { "type": "array", "items": { "type": "object" } }
+      }
+    },
+    "strength": {
+      "type": "object",
+      "required": ["numerator", "numeratorUnit"],
+      "properties": {
+        "numerator": { "type": "number", "exclusiveMinimum": 0 },
+        "numeratorUnit": { "type": "string" },
+        "denominator": { "type": ["number", "null"], "exclusiveMinimum": 0 },
+        "denominatorUnit": { "type": ["string", "null"] },
+        "basis": { "type": ["string", "null"] }
+      }
+    },
+    "fact": {
+      "type": "object",
+      "required": ["id", "domain", "jurisdiction", "populationScope", "status", "evidence", "review"],
+      "properties": {
+        "id": { "type": "string" },
+        "domain": { "type": "string" },
+        "jurisdiction": { "type": "string" },
+        "populationScope": { "type": "string" },
+        "routeScope": { "type": "array", "items": { "type": "string" } },
+        "conditions": { "type": "object" },
+        "value": { "type": "object" },
+        "status": { "enum": ["verified", "pending-review", "needs-review", "conflicting", "expired", "unavailable", "not-applicable"] },
+        "effectiveFrom": { "type": ["string", "null"], "format": "date" },
+        "effectiveTo": { "type": ["string", "null"], "format": "date" },
+        "evidence": { "$ref": "#/$defs/evidence" },
+        "review": { "$ref": "#/$defs/review" }
+      }
+    },
+    "evidence": {
+      "type": "object",
+      "required": ["sourceId", "sourceVersion", "locator", "retrievedAt"],
+      "properties": {
+        "sourceId": { "type": "string" },
+        "sourceVersion": { "type": "string" },
+        "locator": { "type": "string" },
+        "retrievedAt": { "type": "string", "format": "date" },
+        "sourceUrl": { "type": "string", "format": "uri" }
+      }
+    },
+    "review": {
+      "type": "object",
+      "required": ["status"],
+      "properties": {
+        "status": { "enum": ["pending", "approved", "rejected", "re-review-required"] },
+        "reviewedAt": { "type": ["string", "null"], "format": "date" },
+        "reviewerRole": { "type": ["string", "null"] },
+        "reviewRecordId": { "type": ["string", "null"] }
+      }
+    }
+  }
+}

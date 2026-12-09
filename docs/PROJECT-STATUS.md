@@ -1,30 +1,34 @@
-# Project milestone status — V2 infrastructure foundation
+# RxORA project status — V2.3.1 Phase 1
 
-## Included in this repository
-- Telegram Serverless-native project structure.
-- TgCloud CLI pinned to 0.3.0 in package.json.
-- Mini App build output configured as `dist`.
-- Native per-bot SQLite schema.
-- Basic bilingual bot message and callback handlers.
-- Verified-context Mini App endpoints for profile, consent, dashboard, reminders and deletion.
-- Background reminder dispatcher scaffold (disabled in project config until explicitly enabled).
-- Termux/GitHub workflow documentation.
-- Optional Cloudflare R2 architecture notes and commands.
-- GitHub build and manual deployment workflows.
+## Confirmed existing deployment
+- Bot: `@RxORAgent`.
+- Mini App: `https://app9244204074.tgcloud.ai/`.
+- Telegram Serverless app: `app9244204074`.
+- The user confirmed that V2.3 deployed successfully: 31 server/static changes uploaded, 18 static files up to date, webhook synchronized for `message`, `callback_query`, `pre_checkout_query` and `subscription`, and five new database tables migrated.
+- The user's later `npx tgcloud status` reported webhook in sync, working directory clean, static up to date and `npx tgcloud diff` reported no pending changes.
 
-## Not yet connected or production-ready
-- No remote GitHub repository has been created by this ZIP.
-- No Telegram bot has been linked; user must use BotFather and `npx tgcloud login`.
-- No TgCloud deployment has been run from the user's account.
-- Cloudflare R2 bucket has not been created or connected.
-- OCR/AI provider credentials and integration are not enabled.
-- Drug reference/interactions provider is not integrated.
-- Reminder schedule is disabled; delivery reliability and timezone behavior need testing.
-- Legal privacy notice, DPIA, EU MDR assessment and clinical validation are outstanding.
+## V2.3.1 Phase 1 working-copy changes
+- Correct official support identity and central public support/WhatsApp configuration.
+- Bot `/start` and `/menu` behavior; ignore emoji-only/non-text messages; no generic reply flood in groups.
+- More resilient owner Premium emoji capture and a focused `/admin` response.
+- New `savePreferences` endpoint using only the verified `ctx.initData.user.id`; existing DB columns only, no schema migration intended.
+- User metadata refresh without overwriting app-selected language/time-zone preferences.
+- Optional Telegram profile photo display; profile ID hidden by default.
+- Telegram fullscreen state events and safer initialization/error handling.
+- Honest no-feed notification and AI-provider states.
+- Local-only image/PDF preview validation.
 
-## Identity update (2.1.0)
-- Bot username configured as `@RxORAgent`.
-- Owner authorization uses the configured numeric Telegram ID from local git-ignored `tgcloud/lib/private-config.js`.
-- Support `@Farmosia` is a contact-only link, never an admin role.
-- Owner-only `/admin` and `getAdminOverview` expose aggregate counts only.
-- No database schema changes are introduced by this update.
+## Deliberately not connected in Phase 1
+- AI provider and actual AI answers.
+- OCR and secure prescription upload/storage.
+- Medication knowledge source, interactions, alternatives, contraindications, special-population rules and live prices.
+- Reminder delivery and scheduled notification feed.
+
+## Deployment and database safeguards
+- V2.3.1 has not been deployed from this workspace.
+- It is an overlay update; do not replace `.git`, `.tgcloud` credentials or the real ignored owner configuration.
+- No schema migration is expected. Review `npx tgcloud diff` after applying the ZIP. If it reports a schema change, stop and inspect before continuing. Do not run `tgcloud migrate` for this phase unless a separately reviewed schema change requires it.
+- Run build, deploy, webhook sync and status checks from the user's Termux project. Push the reviewed source changes to the existing Private GitHub repository after successful validation.
+
+## Validation notes
+The working copy is being checked for JavaScript syntax, TypeScript/TSX transpilation, JSON validity, stale support handles and unexpected schema changes. A full Vite build cannot be claimed until dependencies are available and `npm run build` succeeds. The update has not been live-tested in the user's Telegram client from this workspace.

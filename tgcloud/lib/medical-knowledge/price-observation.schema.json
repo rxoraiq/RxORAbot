@@ -1,0 +1,31 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://rxora.local/schemas/price-observation-1.0.0.json",
+  "title": "RxORA Medicine Price Observation",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["id", "productId", "amount", "currency", "priceKind", "packBasis", "jurisdiction", "observedAt", "evidence"],
+  "properties": {
+    "id": { "type": "string" },
+    "productId": { "type": "string" },
+    "amount": { "type": "number", "minimum": 0 },
+    "currency": { "const": "IQD" },
+    "priceKind": { "enum": ["official-patient-price", "procurement-award", "tender-offer", "pharmacy-observed", "other"] },
+    "packBasis": { "type": "string", "minLength": 1 },
+    "jurisdiction": { "const": "IQ" },
+    "observedAt": { "type": "string", "format": "date" },
+    "validFrom": { "type": ["string", "null"], "format": "date" },
+    "validTo": { "type": ["string", "null"], "format": "date" },
+    "pharmacyOrTenderRef": { "type": ["string", "null"] },
+    "evidence": {
+      "type": "object",
+      "required": ["sourceId", "sourceVersion", "locator", "retrievedAt"],
+      "properties": {
+        "sourceId": { "type": "string" },
+        "sourceVersion": { "type": "string" },
+        "locator": { "type": "string" },
+        "retrievedAt": { "type": "string", "format": "date" }
+      }
+    }
+  }
+}

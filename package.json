@@ -1,6 +1,6 @@
 {
   "name": "rxora-telegram-serverless",
-  "version": "2.0.0",
+  "version": "2.3.1",
   "private": true,
   "type": "module",
   "scripts": {
@@ -11,7 +11,11 @@
     "tg:status": "tgcloud status",
     "tg:diff": "tgcloud diff",
     "tg:migrate": "tgcloud migrate",
-    "tg:tasks": "tgcloud tasks"
+    "tg:tasks": "tgcloud tasks",
+    "tg:run:setup": "tgcloud run tasks/setupBotCommands '{}'",
+    "tg:check": "tgcloud status && tgcloud diff",
+    "tg:setup-bot": "tgcloud run tasks/setupBotCommands '{}'",
+    "test": "node --test"
   },
   "devDependencies": {
     "@tgcloud/cli": "0.3.0",

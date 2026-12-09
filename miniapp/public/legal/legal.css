@@ -1,0 +1,20 @@
+
+:root{color-scheme:dark;font-family:Inter,"Noto Sans Arabic",system-ui,sans-serif;background:#07131d;color:#eef8fa}
+*{box-sizing:border-box}body{margin:0;background:radial-gradient(ellipse at 10% 0%,#123b3b 0,transparent 36%),#07131d;line-height:1.75}
+main{max-width:900px;margin:0 auto;padding:24px 18px 70px}
+header{border:1px solid #ffffff20;background:#ffffff0b;backdrop-filter:blur(16px);border-radius:20px;padding:20px;margin-bottom:20px}
+.brand{font-weight:800;font-size:22px;letter-spacing:-.7px;color:#75e5d4}.eyebrow{font-size:10px;letter-spacing:1.5px;color:#69dcca;font-weight:800}
+h1{font-size:clamp(28px,5vw,40px);line-height:1.2;margin:12px 0}
+h2{font-size:21px;color:#85e6d9;margin-top:30px}
+h3{font-size:16px;color:#c6e7e2;margin-top:22px}
+p,li{color:#bfd0d4;font-size:14px}
+a{color:#69dfce;text-decoration:none}
+a:hover{text-decoration:underline}
+section,.draft,.table-wrap{border:1px solid #ffffff16;background:#ffffff07;border-radius:16px;padding:16px;margin:14px 0}
+.draft{border-color:#e8bc6455;background:#9d6c1a18;color:#f4d99e;font-size:12px}
+small,.meta{color:#88a3aa;font-size:11px}
+table{width:100%;border-collapse:collapse;font-size:12px}
+th,td{text-align:start;padding:10px;border-bottom:1px solid #ffffff16;color:#bfd0d4;vertical-align:top}
+th{color:#75e5d4}
+.rtl{direction:rtl;font-family:"Noto Sans Arabic",system-ui,sans-serif}
+footer{border-top:1px solid #ffffff18;margin-top:38px;padding-top:18px;color:#78959d;font-size:11px}

@@ -20,4 +20,10 @@ This is an engineering checklist, not a final legal notice or legal opinion.
 - Never imply a drug-interaction check is complete when the appropriate source is not connected.
 
 ## Deletion
-The current delete endpoint removes RxORA application rows for the Telegram account. It cannot remove Telegram chat history or files retained by Telegram, and it does not cover Cloudflare R2 until that layer is implemented. Production deletion must cover every active store, queue, cache, processor and backup lifecycle.
+The current delete endpoint first attempts to cancel any active Telegram Stars auto-renewal, then removes or de-links RxORA application rows for the Telegram account. If Telegram cannot cancel a recurring subscription, deletion stops and the user is asked to contact support. It cannot remove Telegram chat history or files retained by Telegram, and it does not cover Cloudflare R2 until that layer is implemented. Production deletion must cover every active store, queue, cache, processor and backup lifecycle.
+
+
+## Phase 1 account preferences and avatar
+- The Mini App may display the optional Telegram `photo_url` provided in the verified Mini App user payload. The image is used for display only; RxORA does not copy or store the image file in its own database in this phase.
+- The Mini App stores the user's selected language (`ar`/`en`) and IANA time-zone identifier on the existing user record. The selected time zone is used for date display only; no medication reminders are active in this phase.
+- The numeric Telegram ID is not shown by default in the profile screen. The user can explicitly copy it for support or account troubleshooting.

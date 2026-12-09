@@ -1,6 +1,6 @@
 {
-  "project": "RxORA AI Telegram Serverless V2",
-  "version": "2.1.0",
+  "project": "RxORA AI Telegram Serverless V2.3.1",
+  "version": "2.3.1",
   "runtime": "Telegram Serverless",
   "cli": "@tgcloud/cli 0.3.0",
   "frontend": "React + TypeScript + Vite",
@@ -12,7 +12,7 @@
   ],
   "development": "Termux on Android",
   "repository_visibility": "Private",
-  "status": "Infrastructure foundation; account linking, cloud provisioning, AI provider, file gateway and validation remain user-account dependent.",
+  "status": "V2.3.1 release candidate: includes subscription, Telegram Stars billing, activation-code and premium-emoji schema additions. Review `tgcloud migrate --local --dry-run` before deployment. Medical knowledge imports remain preview-only; RxNorm CPC is a US identity reference only. No clinical facts or medication records have been imported into production.",
   "bot_username": "RxORAgent",
   "owner_role": "numeric Telegram ID supplied by the project owner; stored only in local git-ignored config",
   "support_username": "Farmosia (contact only; no admin permissions)",
