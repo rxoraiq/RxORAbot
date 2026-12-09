@@ -1,0 +1,16 @@
+{
+  "project": "RxORA AI Telegram Serverless V2",
+  "version": "2.0.0",
+  "runtime": "Telegram Serverless",
+  "cli": "@tgcloud/cli 0.3.0",
+  "frontend": "React + TypeScript + Vite",
+  "storage": [
+    "Telegram SQLite DB",
+    "Telegram KV",
+    "Telegram Cache",
+    "Optional private Cloudflare R2"
+  ],
+  "development": "Termux on Android",
+  "repository_visibility": "Private",
+  "status": "Infrastructure foundation; account linking, cloud provisioning, AI provider, file gateway and validation remain user-account dependent."
+}

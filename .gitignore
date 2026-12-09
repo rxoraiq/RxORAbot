@@ -1,0 +1,14 @@
+node_modules/
+dist/
+.tgcloud/
+.env
+.env.*
+!.env.example
+.dev.vars
+.wrangler/
+.cloudflare/
+*.log
+.DS_Store
+.vscode/
+.idea/
+coverage/

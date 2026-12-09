@@ -1,0 +1,24 @@
+{
+  "$schema": "./node_modules/@tgcloud/cli/schema/tgcloud.json",
+  "static": {
+    "source": "dist",
+    "spa": true,
+    "immutable": ["/assets/*"],
+    "headers": [
+      {
+        "path": "/*",
+        "set": {
+          "Referrer-Policy": "no-referrer",
+          "X-Content-Type-Options": "nosniff"
+        }
+      }
+    ]
+  },
+  "schedules": {
+    "rxora-reminder-sweep": {
+      "task": "dispatchDueReminders",
+      "cron": "* * * * *",
+      "enabled": false
+    }
+  }
+}
