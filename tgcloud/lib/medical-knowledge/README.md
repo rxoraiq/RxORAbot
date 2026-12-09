@@ -10,6 +10,8 @@ This is the single source-of-truth module for future server-side medication know
 - `import-pipeline.js`: preview-only local batch validation; never writes to the catalogue or database.
 - `adapters/rxnorm-cpc.js`: RxNorm CPC identity parser for RXNCONSO, RXNREL and RXNSAT; it preserves raw relationship edges and U.S.-only identifiers.
 - `adapters/openfda-spl.js`: narrow openFDA SPL identity metadata normalizer.
+- `adapters/dailymed-spl.js`: DailyMed v2 SPL metadata-only normalizer; US-only and reuse-review gated.
+- `adapters/pubchem-compound.js`: PubChem chemical-property candidate normalizer; contributor-level provenance review required and catalogue import disabled.
 - `medications.catalog.json`: intentionally empty initial catalogue; no medicine facts have been imported.
 - `medication-record.schema.json`: proposed medication/product/fact schema.
 - `price-observation.schema.json`: Iraqi price observation schema with explicit price type.
@@ -34,6 +36,10 @@ This is the single source-of-truth module for future server-side medication know
 - Dose calculation: provide a confirmed product concentration / unit as input context; arithmetic remains in `calculations.js`.
 - Drug safety: evaluate only the exact domain and patient/product scope supported by an approved evidence record.
 - Pricing: distinguish patient retail price from procurement award, tender offer and pharmacy observation.
+
+## Phase 3.6.1 open identity enrichment
+
+DailyMed and PubChem adapters return metadata / chemical-identity candidates only. DailyMed label text is not downloaded; PubChem contributor-level licensing is unresolved. Both are review-only and are not enabled in the catalogue import pipeline. See `docs/PHASE3.6.1-OPEN-IDENTITY-ENRICHMENT.md`.
 
 ## RxNorm CPC download and preview
 

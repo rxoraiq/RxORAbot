@@ -39,6 +39,16 @@ export {
 } from './adapters/openfda-spl.js';
 
 export {
+  normalizeDailyMedSplResult,
+  normalizeDailyMedSplResponse
+} from './adapters/dailymed-spl.js';
+
+export {
+  normalizePubChemCompoundResult,
+  normalizePubChemPropertyResponse
+} from './adapters/pubchem-compound.js';
+
+export {
   DRUG_SAFETY_ENGINE_VERSION,
   DRUG_SAFETY_DOMAINS,
   DRUG_SAFETY_ENGINE_STATUS,
