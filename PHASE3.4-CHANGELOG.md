@@ -19,9 +19,11 @@
 - No schema migration, data import, TgCloud deployment or private configuration change is included.
 
 ## Validation status
-- Automated tests: must be run in the target Termux working copy after applying the patch.
-- Production build: must be run after dependency availability is confirmed.
-- Clinical review: required before any production decision-support use.
+- Automated tests: passed in Termux — 88/88.
+- Production build: passed — Vite transformed 1,585 modules.
+- Git whitespace check: passed.
+- GitHub Actions: awaiting pull-request validation.
+- Clinical review: required before clinical decision-support use.
 
 ## Files changed
 - `miniapp/src/medical/calculations.js`
