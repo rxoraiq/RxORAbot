@@ -63,3 +63,10 @@ export {
   createDrugInteractionReview,
   createDuplicateTherapyReview
 } from './drug-interactions-duplicate-therapy.js';
+
+export {
+  IQ_PRODUCT_VERIFICATION_VERSION,
+  IQ_PRODUCT_VERIFICATION_OUTCOME,
+  createIqProductVerificationCandidate,
+  canPublishIqProductVerificationCandidate
+} from './iq-product-verification.js';
