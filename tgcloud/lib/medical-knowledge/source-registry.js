@@ -3,8 +3,8 @@
  * This file stores source metadata and permission gates only. It intentionally
  * contains no copied proprietary monographs, dosing tables, or injectable instructions.
  */
-export const SOURCE_REGISTRY_VERSION = '1.0.0';
-export const REGISTRY_REVIEWED_AT = '2026-12-09';
+export const SOURCE_REGISTRY_VERSION = '1.1.0';
+export const REGISTRY_REVIEWED_AT = '2026-12-10';
 
 export const SOURCE_USE = Object.freeze({
   PUBLIC_DOMAIN_CC0: 'public-domain-cc0',
@@ -280,6 +280,25 @@ export const SOURCES = Object.freeze([
       'Represents US labeling, not Iraqi product authorization.',
       'Use ACTIVE / ARCHIVED status and label update timestamp; do not treat archived labels as current.',
       'Label text alone does not provide complete drug-drug interaction screening.'
+    ],
+    reviewedAt: REGISTRY_REVIEWED_AT
+  },
+  {
+    id: 'PUBCHEM-PUG-REST',
+    name: 'PubChem PUG-REST chemical properties',
+    publisher: 'U.S. National Library of Medicine / National Center for Biotechnology Information',
+    url: 'https://pubchem.ncbi.nlm.nih.gov/pug_rest/PUG_REST.html',
+    jurisdiction: ['GLOBAL'],
+    contentDomains: ['chemical-identifiers', 'chemical-formula', 'molecular-weight', 'inchi-key'],
+    sourceKind: 'aggregated-chemical-reference',
+    useStatus: SOURCE_USE.TERMS_REVIEW_REQUIRED,
+    ingestionStatus: 'candidate-enrichment-only-not-ingestion-approved',
+    automatedAccess: 'PUG-REST; sequential requests limited to no more than 5 per second',
+    commercialReuse: 'PubChem aggregates data from many contributors; check contributor-level provenance and licence for each reused assertion before storage or redistribution',
+    limitations: [
+      'Chemical identifiers and computed properties only; not a drug product catalogue or clinical reference.',
+      'Do not infer generic drug names, indications, doses, interactions, contraindications or product registration.',
+      'Adapter output is candidate-only and blocked from catalogue ingestion until per-record provenance and reuse review is complete.'
     ],
     reviewedAt: REGISTRY_REVIEWED_AT
   },
