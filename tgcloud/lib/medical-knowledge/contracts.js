@@ -14,7 +14,7 @@ export const KNOWLEDGE_STATUS = Object.freeze({
 
 export const CLINICAL_DOMAINS = Object.freeze([
   'monograph', 'indication', 'dose', 'route', 'frequency', 'duration',
-  'contraindication', 'precaution', 'interaction', 'allergy', 'renal-adjustment',
+  'contraindication', 'precaution', 'interaction', 'allergy', 'duplicate-therapy', 'renal-adjustment',
   'hepatic-adjustment', 'pregnancy', 'lactation', 'pediatric', 'geriatric',
   'adverse-effect', 'monitoring', 'reconstitution', 'dilution', 'compatibility',
   'stability', 'storage', 'price'

@@ -37,3 +37,11 @@ export {
   normalizeOpenFdaSplResult,
   normalizeOpenFdaSplResponse
 } from './adapters/openfda-spl.js';
+
+export {
+  DRUG_SAFETY_ENGINE_VERSION,
+  DRUG_SAFETY_DOMAINS,
+  DRUG_SAFETY_ENGINE_STATUS,
+  createDrugSafetyAssessment,
+  getDrugSafetyDomain
+} from './drug-safety-engine.js';
