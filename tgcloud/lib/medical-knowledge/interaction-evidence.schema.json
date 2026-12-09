@@ -1,0 +1,62 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://rxora.local/schemas/interaction-evidence-1.0.0.json",
+  "title": "RxORA Pair-Specific Interaction Evidence Reference",
+  "description": "Evidence metadata for one exact pair of identity-confirmed medication records. This schema does not encode an interaction conclusion, severity, management advice, or a negative result.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "id",
+    "domain",
+    "medicationRecordIds",
+    "jurisdiction",
+    "populationScope",
+    "status",
+    "effectiveFrom",
+    "evidence",
+    "review"
+  ],
+  "properties": {
+    "id": { "type": "string", "minLength": 1 },
+    "domain": { "const": "interaction" },
+    "medicationRecordIds": {
+      "type": "array",
+      "minItems": 2,
+      "maxItems": 2,
+      "uniqueItems": true,
+      "items": { "type": "string", "minLength": 1 }
+    },
+    "jurisdiction": { "type": "string", "minLength": 1 },
+    "populationScope": { "type": "string", "minLength": 1 },
+    "routeScope": { "type": "array", "items": { "type": "string", "minLength": 1 } },
+    "conditions": { "type": "object" },
+    "status": {
+      "enum": ["verified", "pending-review", "needs-review", "conflicting", "expired", "unavailable", "not-applicable"]
+    },
+    "effectiveFrom": { "type": "string", "format": "date" },
+    "effectiveTo": { "type": ["string", "null"], "format": "date" },
+    "evidence": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["sourceId", "sourceVersion", "locator", "retrievedAt"],
+      "properties": {
+        "sourceId": { "type": "string", "minLength": 1 },
+        "sourceVersion": { "type": "string", "minLength": 1 },
+        "locator": { "type": "string", "minLength": 1 },
+        "retrievedAt": { "type": "string", "format": "date" },
+        "sourceUrl": { "type": "string", "format": "uri" }
+      }
+    },
+    "review": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["status"],
+      "properties": {
+        "status": { "enum": ["pending", "approved", "rejected", "re-review-required"] },
+        "reviewedAt": { "type": ["string", "null"], "format": "date" },
+        "reviewerRole": { "type": ["string", "null"] },
+        "reviewRecordId": { "type": ["string", "null"] }
+      }
+    }
+  }
+}
