@@ -21,3 +21,10 @@
 - Drug reference/interactions provider is not integrated.
 - Reminder schedule is disabled; delivery reliability and timezone behavior need testing.
 - Legal privacy notice, DPIA, EU MDR assessment and clinical validation are outstanding.
+
+## Identity update (2.1.0)
+- Bot username configured as `@RxORAgent`.
+- Owner authorization uses the configured numeric Telegram ID from local git-ignored `tgcloud/lib/private-config.js`.
+- Support `@Farmosia` is a contact-only link, never an admin role.
+- Owner-only `/admin` and `getAdminOverview` expose aggregate counts only.
+- No database schema changes are introduced by this update.

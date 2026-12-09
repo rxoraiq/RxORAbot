@@ -4,6 +4,14 @@
 
 This version is designed around Telegram's native Serverless runtime. It does **not** run FastAPI, aiogram, Docker, PostgreSQL, or a separate always-on server.
 
+## Bot identity
+- Bot: `@RxORAgent`
+- Owner authorization: numeric Telegram ID stored in local-only `tgcloud/lib/private-config.js`
+- Support contact: `@Farmosia` (contact-only; no admin rights)
+- Hosted Mini App: `https://app9244204074.tgcloud.ai/`
+
+Before deploying this revision, create the ignored private config exactly as documented in `docs/OWNER-AND-SUPPORT.md`. Do not force-add it to Git.
+
 ## Main components
 - `tgcloud/handlers/`: Telegram update handlers.
 - `tgcloud/endpoints/`: authenticated Mini App backend functions.

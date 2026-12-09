@@ -1,6 +1,6 @@
 {
   "project": "RxORA AI Telegram Serverless V2",
-  "version": "2.0.0",
+  "version": "2.1.0",
   "runtime": "Telegram Serverless",
   "cli": "@tgcloud/cli 0.3.0",
   "frontend": "React + TypeScript + Vite",
@@ -12,5 +12,9 @@
   ],
   "development": "Termux on Android",
   "repository_visibility": "Private",
-  "status": "Infrastructure foundation; account linking, cloud provisioning, AI provider, file gateway and validation remain user-account dependent."
+  "status": "Infrastructure foundation; account linking, cloud provisioning, AI provider, file gateway and validation remain user-account dependent.",
+  "bot_username": "RxORAgent",
+  "owner_role": "numeric Telegram ID supplied by the project owner; stored only in local git-ignored config",
+  "support_username": "Farmosia (contact only; no admin permissions)",
+  "miniapp_url": "https://app9244204074.tgcloud.ai/"
 }

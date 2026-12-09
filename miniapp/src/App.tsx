@@ -7,7 +7,7 @@ import {
 import { callEndpoint } from './serverless';
 
 type Lang = 'en' | 'ar';
-type Page = 'home' | 'scan' | 'drugs' | 'schedule' | 'profile';
+type Page = 'home' | 'scan' | 'drugs' | 'schedule' | 'profile' | 'admin';
 type Profile = {
   telegramId: number;
   firstName: string;
@@ -16,6 +16,10 @@ type Profile = {
   policyVersion: string;
   privacyAcknowledged: boolean;
   healthProcessingGranted: boolean;
+  isOwner: boolean;
+  botUsername: string;
+  supportUsername: string;
+  supportUrl: string | null;
 };
 const text = {
   en: {
@@ -25,14 +29,14 @@ const text = {
     schedule: 'Medication reminders', profile: 'Account & privacy',
     home: 'Home', scanTab: 'Scan', drugTab: 'Drugs', scheduleTab: 'Reminders',
     privacy: 'Privacy comes first', privacyText: 'RxORA is being configured. Do not submit real prescriptions until secure upload, processing consent and medical review are enabled.',
-    accept: 'I have read the privacy notice', health: 'I explicitly agree to health-data processing for the enabled feature',
+    accept: 'I have read the privacy notice',
     continue: 'Continue', notReady: 'Not enabled yet', scanText: 'Secure prescription image upload and OCR will be activated in a later milestone. Do not upload real prescriptions yet.',
     drugText: 'A verified, licensed medication reference source has not been connected yet. RxORA will not show invented drug facts.',
     reminderText: 'The reminder scheduler is a technical preview. Do not rely on it for time-critical or safety-critical medication.',
     firstName: 'Account', timezone: 'Time zone', language: 'Language', sources: 'Sources & verification',
-    help: 'Help & safety', delete: 'Delete my RxORA data', deleteConfirm: 'Delete this Telegram account’s RxORA database records?',
+    help: 'Help & safety', support: 'Contact support', owner: 'Owner dashboard', delete: 'Delete my RxORA data', deleteConfirm: 'Delete this Telegram account’s RxORA database records?',
     deleted: 'RxORA application records deleted.', back: 'Back', loading: 'Loading…', error: 'Could not load RxORA data.',
-    notice: 'Informational support only — not diagnosis, prescribing or emergency care.'
+    notice: 'Informational support only — not diagnosis, prescribing or emergency care.', adminTitle: 'Owner dashboard', adminHint: 'Aggregate system counts only. No patient-level prescription content is displayed.'
   },
   ar: {
     welcome: 'رفيقك الذكي لفهم الوصفات والأدوية',
@@ -41,14 +45,14 @@ const text = {
     schedule: 'تذكيرات الأدوية', profile: 'الحساب والخصوصية',
     home: 'الرئيسية', scanTab: 'الوصفات', drugTab: 'الأدوية', scheduleTab: 'التذكيرات',
     privacy: 'الخصوصية أولاً', privacyText: 'يجري إعداد RxORA. لا ترسل وصفات طبية حقيقية قبل تفعيل الرفع الآمن وموافقة معالجة البيانات والمراجعة الطبية.',
-    accept: 'قرأت إشعار الخصوصية', health: 'أوافق صراحةً على معالجة البيانات الصحية للميزة التي سيتم تفعيلها',
+    accept: 'قرأت إشعار الخصوصية',
     continue: 'متابعة', notReady: 'غير مفعّل حالياً', scanText: 'سيتم تفعيل رفع صور الوصفات ومعالجتها بطريقة آمنة في مرحلة لاحقة. لا ترفع وصفات حقيقية الآن.',
     drugText: 'لم يتم ربط مصدر دوائي مرخّص وموثوق بعد؛ لذلك لن يعرض RxORA معلومات دوائية مخمّنة.',
     reminderText: 'محرك التذكيرات في مرحلة الإعداد التقني. لا تعتمد عليه للأدوية الحرجة أو التي تتطلب توقيتاً دقيقاً.',
     firstName: 'الحساب', timezone: 'المنطقة الزمنية', language: 'اللغة', sources: 'المصادر والتحقق',
-    help: 'المساعدة والسلامة', delete: 'حذف بيانات RxORA', deleteConfirm: 'هل تريد حذف سجلات حسابك من قاعدة بيانات RxORA؟',
+    help: 'المساعدة والسلامة', support: 'التواصل مع الدعم', owner: 'لوحة المالك', delete: 'حذف بيانات RxORA', deleteConfirm: 'هل تريد حذف سجلات حسابك من قاعدة بيانات RxORA؟',
     deleted: 'تم حذف سجلات RxORA الخاصة بحسابك.', back: 'رجوع', loading: 'جارٍ التحميل…', error: 'تعذر تحميل بيانات RxORA.',
-    notice: 'معلومات مساعدة فقط؛ لا يقدم تشخيصاً أو وصف علاج أو رعاية طارئة.'
+    notice: 'معلومات مساعدة فقط؛ لا يقدم تشخيصاً أو وصف علاج أو رعاية طارئة.', adminTitle: 'لوحة المالك', adminHint: 'إحصائيات إجمالية للنظام فقط، دون عرض محتوى وصفات المستخدمين.'
   }
 };
 
@@ -57,7 +61,7 @@ export default function App() {
   const [page, setPage] = useState<Page>('home');
   const [profile, setProfile] = useState<Profile | null>(null);
   const [privacyChecked, setPrivacyChecked] = useState(false);
-  const [healthChecked, setHealthChecked] = useState(false);
+  const [adminStats, setAdminStats] = useState<any>(null);
   const [loading, setLoading] = useState(true);
   const [working, setWorking] = useState(false);
   const [error, setError] = useState('');
@@ -80,11 +84,17 @@ export default function App() {
     try {
       await callEndpoint('saveConsent', { consentType: 'privacy_ack', granted: true, policyVersion: profile?.policyVersion });
       await callEndpoint('saveConsent', { consentType: 'terms_ack', granted: true, policyVersion: profile?.policyVersion });
-      if (healthChecked) {
-        await callEndpoint('saveConsent', { consentType: 'health_data_processing', granted: true, policyVersion: profile?.policyVersion });
-      }
+      // Health-data consent remains a separate, optional consent. It is not
+      // bundled with privacy acknowledgement and is not required while scanning is disabled.
       setProfile(p => p ? { ...p, privacyAcknowledged: true } : p);
     } catch (e: any) { setError(e.message || 'Consent could not be saved'); }
+    finally { setWorking(false); }
+  }
+
+  async function loadAdminStats() {
+    setWorking(true); setError('');
+    try { setAdminStats(await callEndpoint('getAdminOverview')); setPage('admin'); }
+    catch (e: any) { setError(e.message || 'Owner dashboard unavailable'); }
     finally { setWorking(false); }
   }
 
@@ -129,8 +139,7 @@ export default function App() {
           <h1>{t.privacy}</h1>
           <p>{t.privacyText}</p>
           <label className="check-row"><input type="checkbox" checked={privacyChecked} onChange={e => setPrivacyChecked(e.target.checked)}/><span>{t.accept}</span></label>
-          <label className="check-row"><input type="checkbox" checked={healthChecked} onChange={e => setHealthChecked(e.target.checked)}/><span>{t.health}</span></label>
-          <p className="micro-note">The health-data processing consent is recorded separately and is not inferred from the privacy acknowledgment.</p>
+          <p className="micro-note">Health-data processing requires a separate, feature-specific consent. RxORA will request it only when secure prescription processing is ready.</p>
           <button className="primary-button" disabled={!privacyChecked || working} onClick={acceptPrivacy}>{working ? t.loading : t.continue}<ChevronRight size={17}/></button>
         </main>
       ) : (
@@ -161,8 +170,11 @@ export default function App() {
             <div className="setting-row"><Clock3/><span>{t.timezone}</span><b>{profile?.timezone || 'UTC'}</b></div>
             <div className="setting-row"><BookOpen/><span>{t.sources}</span><b>Not connected</b></div>
             <div className="setting-row"><CircleHelp/><span>{t.help}</span><b>/help</b></div>
+            <div className="setting-row"><Globe2/><span>{t.support}</span><a className="support-link" href={profile?.supportUrl || 'https://t.me/Farmosia'} target="_blank" rel="noreferrer">@{profile?.supportUsername || 'Farmosia'}</a></div>
+            {profile?.isOwner && <button className="admin-button" disabled={working} onClick={loadAdminStats}><ShieldCheck size={16}/>{t.owner}</button>}
             <button className="danger-button" disabled={working} onClick={deleteData}><LockKeyhole size={16}/>{t.delete}</button>
           </section>}
+          {page === 'admin' && profile?.isOwner && <section className="content-panel glass"><div className="eyebrow"><ShieldCheck size={14}/> OWNER ONLY</div><h1>{t.adminTitle}</h1><p>{t.adminHint}</p>{adminStats ? <div className="admin-stats">{Object.entries(adminStats).map(([key,value]) => <div className="admin-stat glass" key={key}><small>{key.replace(/([A-Z])/g, ' $1')}</small><strong>{String(value)}</strong></div>)}</div> : <p>{t.loading}</p>}<button className="secondary-button" onClick={() => setPage('profile')}>{t.back}</button></section>}
         </main>
       )}
 

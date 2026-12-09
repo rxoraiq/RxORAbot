@@ -14,3 +14,7 @@
 - Do not enable image processing until privacy consent, secure file transfer, retention/deletion and provider-secret handling are configured.
 - Before a full `tgcloud push`, run `npm run build` and inspect `npx tgcloud status`.
 - After changing `schema.js`, deploy the schema and run `npx tgcloud migrate` as a separate reviewed step.
+
+- Owner access is based only on numeric Telegram IDs from the local-only `tgcloud/lib/private-config.js`; never grant access by username.
+- `tgcloud/lib/private-config.js` is git-ignored but is a deployed Serverless module; create it locally before `tgcloud push`. Never use `git add -f` on it.
+- The support Telegram account is a contact destination only and has no admin permissions.

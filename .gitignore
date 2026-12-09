@@ -12,3 +12,6 @@ dist/
 .vscode/
 .idea/
 coverage/
+
+# Local-only owner configuration; TgCloud deploys this module, Git does not.
+tgcloud/lib/private-config.js
