@@ -1,4 +1,11 @@
 import test from 'node:test';
+import {
+  REGISTRY_RECORD_FAMILIES,
+  registryRecordStorageKey,
+  validateVersionedRegistryRecord,
+  buildRegistryIndexEntries
+} from '../cloudflare/ai-gateway/src/registry-foundation.js';
+
 import { readFileSync } from 'node:fs';
 import assert from 'node:assert/strict';
 import { generateKeyPairSync, randomBytes, sign, webcrypto } from 'node:crypto';
@@ -1208,4 +1215,69 @@ test('an exhausted global provider quota does not consume per-user quota or grow
   const saved = env.AI_REGISTRY.storage.kv.get('chatUsage');
   assert.deepEqual(saved.users, {});
   assert.equal(saved.providerDaily, 40);
+});
+const stamp = '2026-12-10T12:00:00.000Z';
+const connection = (id, provider = 'openrouter') => ({
+  schemaVersion: 1, type: 'providerConnection', id, provider,
+  credentialFingerprint: { algorithm: 'HMAC-SHA-256', keyVersion: 'v1', value: 'b'.repeat(64) },
+  encryptedCredential: { algorithm: 'AES-256-GCM', iv: 'iv', ciphertext: 'ciphertext' },
+  connectionStatus: 'unverified'
+});
+
+test('registry foundation declares the accepted versioned record families', () => {
+  assert.deepEqual(REGISTRY_RECORD_FAMILIES, [
+    'providerConnection', 'providerPrincipal', 'providerModelDefinition', 'connectionModelAccess',
+    'providerQuota', 'quotaBucketBinding', 'quotaReservation', 'routerPolicy', 'routerActivity', 'migration'
+  ]);
+});
+
+test('canonical storage keys are versioned and composite identities remain distinct', () => {
+  assert.equal(registryRecordStorageKey('providerConnection', connection('key-a')), 'providerConnection:v1:key-a');
+  assert.equal(registryRecordStorageKey('connectionModelAccess', { providerConnectionId: 'key-a', providerModelDefinitionId: 'model-a' }), 'connectionModelAccess:v1:key-a:model-a');
+  assert.equal(registryRecordStorageKey('quotaBucketBinding', { subjectType: 'providerConnection', subjectId: 'key-a', quotaBucketId: 'bucket-a' }), 'quotaBucketBinding:v1:providerConnection:key-a:bucket-a');
+  assert.throws(() => registryRecordStorageKey('providerConnection', connection('bad:id')), /registry_record_invalid/);
+});
+
+test('provider connections require an encrypted credential envelope and reject plaintext secrets', () => {
+  const valid = connection('key-a');
+  assert.equal(validateVersionedRegistryRecord(valid), valid);
+  assert.throws(() => validateVersionedRegistryRecord({ ...connection('key-b'), encryptedCredential: { algorithm: 'AES-128', iv: 'x', ciphertext: 'y' } }), /registry_credential_envelope_invalid/);
+  assert.throws(() => validateVersionedRegistryRecord({ ...connection('key-c'), apiKey: 'plaintext' }), /registry_plaintext_secret_forbidden/);
+});
+
+test('connection/model access is separate from global model definition', () => {
+  const access = { schemaVersion: 1, type: 'connectionModelAccess', providerConnectionId: 'key-a', providerModelDefinitionId: 'model-a', availability: 'unknown' };
+  assert.equal(validateVersionedRegistryRecord(access), access);
+  assert.throws(() => validateVersionedRegistryRecord({ ...access, availability: 'available-ish' }), /registry_model_availability_invalid/);
+});
+
+test('quota observations require typed scope and explicit freshness', () => {
+  const quota = { schemaVersion: 1, type: 'providerQuota', id: 'quota-a', provider: 'openrouter', scopeType: 'account', scopeRef: { type: 'providerPrincipal', id: 'principal-a' }, limitType: 'requests', unit: 'requests', window: 'daily', limit: 100, remaining: null, observedAt: stamp, expiresAt: '2026-12-10T13:00:00.000Z', confidence: 'high' };
+  assert.equal(validateVersionedRegistryRecord(quota), quota);
+  assert.throws(() => validateVersionedRegistryRecord({ ...quota, expiresAt: stamp }), /registry_quota_freshness_invalid/);
+  assert.throws(() => validateVersionedRegistryRecord({ ...quota, scopeRef: { type: 'unknown', id: 'x' } }), /registry_quota_scope_invalid/);
+});
+
+test('quota reservations preserve explicit lifecycle and idempotency identity', () => {
+  const reservation = { schemaVersion: 1, type: 'quotaReservation', quotaBucketId: 'bucket-a', id: 'reservation-a', idempotencyKey: 'attempt-a', units: 10, createdAt: stamp, expiresAt: '2026-12-10T13:00:00.000Z', state: 'uncertain' };
+  assert.equal(validateVersionedRegistryRecord(reservation), reservation);
+  assert.throws(() => validateVersionedRegistryRecord({ ...reservation, state: 'retry' }), /registry_reservation_state_invalid/);
+  assert.throws(() => validateVersionedRegistryRecord({ ...reservation, units: 0 }), /registry_reservation_units_invalid/);
+});
+
+test('derived indexes are deterministic, deduplicated and rebuildable from canonical records', () => {
+  const records = [
+    connection('key-b'), connection('key-a'),
+    { schemaVersion: 1, type: 'providerPrincipal', id: 'principal-a', provider: 'openrouter', scopeType: 'account', scopeFingerprint: { algorithm: 'HMAC-SHA-256', keyVersion: 'v1', value: 'a'.repeat(64) }, identitySource: 'provider_api', confidence: 'high' },
+    { schemaVersion: 1, type: 'providerModelDefinition', id: 'model-a', provider: 'openrouter', providerModelId: 'vendor/model', modelLifecycleStatus: 'active' },
+    { schemaVersion: 1, type: 'connectionModelAccess', providerConnectionId: 'key-a', providerModelDefinitionId: 'model-a', availability: 'available' },
+    { schemaVersion: 1, type: 'quotaBucketBinding', subjectType: 'providerConnection', subjectId: 'key-a', quotaBucketId: 'bucket-a' }
+  ];
+  const indexes = buildRegistryIndexEntries(records);
+  assert.deepEqual(indexes, buildRegistryIndexEntries([...records].reverse()));
+  const providerIndex = indexes.find((entry) => entry.key === 'providerConnectionIndex:v1:openrouter');
+  assert.deepEqual(providerIndex.recordKeys, ['providerConnection:v1:key-a', 'providerConnection:v1:key-b']);
+  assert.ok(indexes.some((entry) => entry.key === `providerPrincipalIndex:v1:openrouter:${'a'.repeat(64)}`));
+  assert.ok(indexes.some((entry) => entry.key === 'connectionModelAccessIndex:v1:key-a'));
+  assert.ok(indexes.some((entry) => entry.key === 'quotaBucketBindingBucketIndex:v1:bucket-a'));
 });
