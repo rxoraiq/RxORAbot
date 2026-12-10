@@ -1,6 +1,6 @@
 # RxORA Provider Architecture — Architecture Decision Record
 
-Status: Proposed — aligned with the Phase 3.13.8-B design contract; owner acceptance pending
+Status: Owner-accepted architecture — aligned with the Phase 3.13.8-B design contract (accepted 2026-12-10)
 Phase: 3.13.8-A / 3.13.8-B
 Detailed contract: `docs/phase-3.13.8/PHASE3.13.8-B-DESIGN-CORRECTIONS.md`
 
@@ -259,6 +259,6 @@ No deployment or production data mutation is authorized by this ADR.
 
 The earlier one-connection-per-provider-account, connection-scoped model catalog, and connection-only quota-key proposals are superseded by this ADR and the detailed Phase 3.13.8-B contract.
 
-The design is technically aligned but remains proposed pending explicit owner acceptance.
+The design is technically aligned, and the project owner explicitly accepted it on 2026-12-10. Implementation planning and a separate reviewed code PR are authorized. Production data mutation, Durable Object migration, secret changes, Worker deployment, and traffic changes remain subject to independent review and explicit authorization.
 
 Implementation must not start until that decision gate is satisfied.

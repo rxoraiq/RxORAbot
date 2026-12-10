@@ -1,7 +1,7 @@
 # Phase 3.13.8-B — Design Corrections and Data Model Contract
 
 Date: 2026-12-10
-Status: Proposed for review — documentation only
+Status: Owner-accepted architecture — documentation only; implementation planning authorized
 Base: `main` at `577a3f9f2cc692e1dffa8c3c34e9decc5389ed5e`
 Related ADR: `docs/phase-3.13.8/PROVIDER-ARCHITECTURE-ADR.md`
 
@@ -9,7 +9,7 @@ Related ADR: `docs/phase-3.13.8/PROVIDER-ARCHITECTURE-ADR.md`
 
 This document resolves the data-model ambiguities that must be settled before Phase 3.13.8-B implementation. It clarifies (1) provider credentials versus provider-side account/project identity, (2) provider-wide model definitions versus connection-specific model access, (3) shared upstream quota scopes versus RxORA reservations, and (4) the evidence required for FREE_ONLY routing.
 
-This document does **not** authorize Worker code changes, Durable Object writes, migrations, secret changes, deployment, or production traffic changes. Where it conflicts with the earlier proposed ADR on these four subjects, this document is the more specific design contract. The ADR remains in force for unrelated security, routing, capability, streaming, and subscription decisions.
+This document is a documentation-only design contract. Owner acceptance authorizes implementation planning and a separate reviewed code PR; it does not authorize production Durable Object data mutation, migrations, secret changes, deployment, or production traffic changes. Where it conflicts with the earlier proposed ADR on these four subjects, this document is the more specific design contract. The ADR remains in force for unrelated security, routing, capability, streaming, and subscription decisions.
 
 ## 2. Canonical entity boundaries
 
@@ -263,7 +263,7 @@ Do not hand-author transitive dependency versions. The lockfile change should be
 
 ## 9. Phase B implementation acceptance criteria
 
-Phase 3.13.8-B implementation is not ready to begin until the design is reviewed and these decisions are accepted. Implementation tests must demonstrate at least:
+The design decision gate was satisfied by explicit owner acceptance recorded on 2026-12-10. Implementation may proceed only through a separate reviewed code PR, and its tests MUST demonstrate at least:
 
 - two distinct API keys for one verified account create two ProviderConnections and share applicable account/project quota buckets;
 - two unrelated accounts using the same provider remain separate;
@@ -285,7 +285,7 @@ This document does not implement a production Durable Object migration, Worker d
 
 ## 11. Decision gate
 
-After technical review, update the ADR to reference this contract. Both documents remain Proposed until the project owner explicitly accepts these decisions; record that acceptance in both documents. Only after that explicit acceptance should implementation tickets and the Phase 3.13.8-B code PR be created.
+The ADR references this contract and is aligned with it. **Owner acceptance recorded: 2026-12-10.** The project owner explicitly accepted the corrected architecture and authorized proceeding with implementation planning and a separate Phase 3.13.8-B code PR. This acceptance does not authorize Worker deployment, production Durable Object data mutation, production migration, secret changes, or traffic changes.
 
 No production data mutation or deployment is authorized by this document.
 
@@ -403,6 +403,6 @@ In addition to §9, implementation tests MUST demonstrate:
 
 ## 14. Review and decision status
 
-Technical review of this document and its relationship to the current ADR and Worker implementation is complete. The ADR is aligned with this contract in this PR, but the architecture remains **proposed pending owner acceptance**.
+Technical review of this document and its relationship to the current ADR and Worker implementation is complete. The ADR is aligned with this contract. **The project owner explicitly accepted this architecture on 2026-12-10.** This satisfies the architecture decision gate for implementation planning and a separate code PR; all production migration, secret-change, deployment, and traffic-change gates remain independently blocked until separately reviewed and authorized.
 
 No Worker implementation, Durable Object write, production migration, deployment, or traffic change is authorized by this review.
