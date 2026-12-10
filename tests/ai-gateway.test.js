@@ -204,6 +204,30 @@ test('Cloudflare Workers AI probe resolves only the configured account-scoped en
   } finally { globalThis.fetch = originalFetch; }
 });
 
+
+test('Cloudflare model presets exclude the deprecated Nemotron 3 120B model', () => {
+  const source = readFileSync(
+    new URL('../miniapp/src/App.tsx', import.meta.url),
+    'utf8'
+  );
+  const start = source.indexOf('const AI_MODEL_PRESETS:');
+  const end = source.indexOf('type AdminRecords', start);
+
+  assert.ok(start >= 0 && end > start, 'AI model preset block must exist');
+
+  const presetBlock = source.slice(start, end);
+
+  assert.ok(
+    presetBlock.includes('@cf/qwen/qwen3.8-27b'),
+    'Current Qwen 3.8 27B preset must exist'
+  );
+  assert.equal(
+    presetBlock.includes('@cf/nvidia/nemotron-3-120b-a12b'),
+    false,
+    'Deprecated Nemotron 3 120B must not be offered'
+  );
+});
+
 test('Cloudflare Workers AI refuses missing account ID before making an upstream request', async () => {
   const env = makeEnv();
   const originalFetch = globalThis.fetch;

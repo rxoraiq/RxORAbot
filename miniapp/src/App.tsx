@@ -65,7 +65,7 @@ const AI_MODEL_PRESETS: Array<{provider:AIProviderId;label:string;modelId:string
   {provider:'zai',label:'Z.AI GLM-4.5 Flash · $0/token',modelId:'glm-4.5-flash',billingTier:'free'},
   {provider:'cloudflare',label:'Cloudflare Z.AI GLM-4.7 Flash · Free-plan quota',modelId:'@cf/zai-org/glm-4.7-flash',billingTier:'paid'},
   {provider:'cloudflare',label:'Cloudflare Google Gemma 4 26B · Free-plan quota',modelId:'@cf/google/gemma-4-26b-a4b-it',billingTier:'paid'},
-  {provider:'cloudflare',label:'Cloudflare NVIDIA Nemotron 3 120B · Free-plan quota',modelId:'@cf/nvidia/nemotron-3-120b-a12b',billingTier:'paid'}
+  {provider:'cloudflare',label:'Cloudflare Qwen 3.8 27B · Free-plan quota',modelId:'@cf/qwen/qwen3.8-27b',billingTier:'paid'}
 ]
 type AdminRecords = {
   subscriptions: Array<{id:number;tgId:number;planSlug:string;status:string;source:string;startsAt:number;endsAt:number;autoRenew:boolean;telegramChargeId:string|null}>;

@@ -13,6 +13,10 @@
 - Cloudflare Workers Free includes 10,000 Neurons/day; requests fail when the daily allocation is exhausted. Workers Paid bills above the daily allocation, so Cloudflare model records default to Paid/unknown until the owner verifies a Free-plan account.
 - Direct Gemini API is not integrated; Gemma 4 models are available separately through OpenRouter and Cloudflare Workers AI.
 
+## Catalog correction before release
+- Replaced the Cloudflare Nemotron 3 120B preset, deprecated by Cloudflare on November 20, 2026, with the current Qwen 3.8 27B chat model.
+- Cloudflare Workers AI presets remain Paid/unknown until the owner verifies the account billing plan and daily Neurons allowance.
+
 ## Compatibility and safety
 - No Durable Object schema or migration changes.
 - Provider URLs remain fixed; arbitrary endpoints are not accepted.
