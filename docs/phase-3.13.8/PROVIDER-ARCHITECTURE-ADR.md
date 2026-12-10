@@ -1,301 +1,264 @@
 # RxORA Provider Architecture — Architecture Decision Record
 
-Status: Proposed
-Phase: 3.13.8-A
+Status: Owner-accepted architecture — aligned with the Phase 3.13.8-B design contract (accepted 2026-12-10)
+Phase: 3.13.8-A / 3.13.8-B
+Detailed contract: `docs/phase-3.13.8/PHASE3.13.8-B-DESIGN-CORRECTIONS.md`
 
 ## 1. Core decision
 
-Separate provider credentials from model metadata.
+Separate provider credentials, provider-side quota identity, provider-wide model definitions, connection-specific access, and upstream quota observations.
 
-A provider account has one ProviderConnection.
+A `ProviderConnection` represents one credential/API key, not one provider account. One provider-side account, organization, or project (`ProviderPrincipal`) may be associated with multiple connections when that relationship is verified. Do not infer a shared account from the provider name.
 
-Multiple ModelCatalogEntry records can reference that connection.
+A provider-wide `ProviderModelDefinition` is unique by exact provider + providerModelId. A `ConnectionModelAccess` record describes whether a specific credential connection can access that model and under which entitlement.
 
-A model record must not contain a duplicated provider API key.
+A model definition must not contain credentials or connection-specific entitlement.
+
+`ProviderQuota` is the canonical source for upstream quota observations. `QuotaReservation` is RxORA's separate local reservation/accounting record.
+
+The detailed B design contract is authoritative for corrected entity, evidence, quota-scope, and FREE_ONLY requirements.
 
 ## 2. Storage strategy
 
-Keep the existing AIRegistry Durable Object and its current
-deterministic identity.
+Keep the existing `AIRegistry` Durable Object, its current namespace, class, and deterministic object identity.
 
-Do not rename the Durable Object class.
-
-Do not create a new production namespace in Phase A.
-
-Add logically separate storage records using versioned key prefixes.
+Do not create a new production namespace or rename the Durable Object class for this phase. Add logically separate versioned records inside the existing Durable Object.
 
 Proposed logical keys:
+- `providerConnection:v1:<connection-id>`
+- `providerConnectionIndex:v1:<provider>`
+- `providerPrincipal:v1:<principal-id>`
+- `providerPrincipalIndex:v1:<provider>:<scope-fingerprint>`
+- `providerModelDefinition:v1:<model-definition-id>`
+- `providerModelIndex:v1:<provider>`
+- `connectionModelAccess:v1:<connection-id>:<model-definition-id>`
+- `connectionModelAccessIndex:v1:<connection-id>`
+- `providerQuota:v1:<quota-bucket-id>`
+- `quotaBucketBinding:v1:<subject-type>:<subject-id>:<quota-bucket-id>`
+- `quotaReservation:v1:<quota-bucket-id>:<reservation-id>`
+- `routerPolicy:v1:active`
+- `routerActivity:v1:<bucket>:<request-id>`
+- `migration:v1:<migration-id>`
 
-- providerConnection:v1:<connection-id>
-- providerConnectionIndex:v1:<provider>
-- modelCatalog:v1:<model-entry-id>
-- modelCatalogIndex:v1:<connection-id>
-- providerQuota:v1:<connection-id>:<scope>
-- quotaReservation:v1:<connection-id>:<reservation-id>
-- routerPolicy:v1:active
-- routerActivity:v1:<bucket>:<request-id>
-- migration:v1:<migration-id>
+Canonical records are authoritative. Indexes are derived/rebuildable references. Do not store duplicate authoritative remaining/reset values in ProviderConnection or billing evidence.
 
-These records remain inside the existing Durable Object storage.
+Use `transactionSync()` for related synchronous storage changes. Never await network operations inside a storage transaction.
 
-Use transactionSync() for related synchronous storage changes.
-Do not await network operations inside a storage transaction.
+## 3. ProviderConnection and ProviderPrincipal
 
-## 3. ProviderConnection
+### ProviderConnection
 
-Proposed fields:
+A connection represents one provider credential and its adapter context. Conceptual fields:
+- `id`, `provider`
+- `encryptedCredential` (AES-256-GCM envelope; server-side only)
+- `credentialFingerprint` (keyed, domain-separated HMAC with key version)
+- `connectionStatus`, `verificationMetadata`
+- `providerPrincipalRefs` (zero or more verified principal references)
+- `createdAt`, `updatedAt`, `lastVerifiedAt`
 
-- id
-- provider
-- encryptedCredential
-- credentialAlgorithm
-- accountMetadata
-- accountFingerprint
-- connectionStatus
-- verificationMetadata
-- quotaMetadata
-- createdAt
-- updatedAt
-- lastVerifiedAt
+Different API keys remain different connections even when they belong to the same account.
 
-The credential is encrypted server-side with AES-256-GCM.
+The same credential may be deduplicated only when provider identity, versioned keyed fingerprint, and compatible connection context match. Never merge credentials across providers. Unknown provider account identity remains unknown.
 
-The browser receives only safe connection metadata.
+The fingerprint HMAC key must be a separate versioned Worker secret from `VAULT_ENCRYPTION_KEY`. Never expose fingerprints or credential material in public responses or logs.
 
-No API key or ciphertext is returned to the frontend.
+### ProviderPrincipal
 
-Provider endpoints are selected from fixed backend adapters.
+A principal is a non-secret internal representation of a verified provider-side account, organization, project, workspace, or provider-specific quota owner.
 
-## 4. Credential identity
+Conceptual fields:
+- opaque RxORA-generated `id`, `provider`, `scopeType`
+- keyed `scopeFingerprint` and fingerprint-key version
+- `identitySource`, `verifiedAt`, `confidence`
 
-Different API keys from the same provider must remain separate
-connections.
+One principal may be referenced by multiple connections. A connection may reference multiple hierarchical scopes where verified.
 
-Models using the exact same API key for the same provider may
-share one connection.
+Do not expose raw account/billing identifiers to ordinary users. Do not infer identity or shared quota from provider name alone.
 
-Do not merge credentials from different provider types.
+## 4. Provider-wide model definitions and connection-specific access
 
-Use a keyed HMAC fingerprint with domain-separated key derivation
-for stable secret comparison.
+### ProviderModelDefinition
 
-Do not store plaintext API keys or ordinary unsalted hashes.
+One canonical definition exists per exact provider + providerModelId.
 
-The migration must not log decrypted credentials or fingerprints.
+Conceptual fields include:
+- `id`, `provider`, `providerModelId`, `displayName`
+- `discoverySource`, `catalogVersion`
+- `contextLength`, `inputModalities`, `outputModalities`
+- `declaredCapabilities`, capability evidence references
+- sourced `publicPricingEvidence`
+- `modelLifecycleStatus`, `firstDiscoveredAt`, `lastDiscoveredAt`
 
-## 5. ModelCatalogEntry
+It must not contain a connection ID, API key, account entitlement, or per-connection availability.
 
-Proposed fields:
+### ConnectionModelAccess
 
-- id
-- providerConnectionId
-- providerModelId
-- displayName
-- source
-- catalogVersion
-- contextLength
-- inputModalities
-- outputModalities
-- capabilities
-- pricing
-- billingClassification
-- modelStatus
-- experimental
-- deprecatedAt
-- priceVerifiedAt
-- lastDiscoveredAt
-- lastTestedAt
-- qualityScore
-- latencyMetrics
+This record joins one ProviderConnection to one ProviderModelDefinition.
 
-Catalog records contain metadata, not credentials.
+Conceptual fields include:
+- `id`, `providerConnectionId`, `providerModelDefinitionId`
+- `availability` (`available`, `unavailable`, `unknown`)
+- `accessSource`, `entitlementStatus`, `billingEvidence`
+- `lastDiscoveryAt`, `lastTest`, `lastTestedAt`, `accessExpiresAt`
 
-A model must not be considered chat-compatible merely because
-it appears in a provider's model list.
+A model in a public catalog does not prove that a specific connection can access it.
 
-## 6. Billing classification
+A successful chat probe proves only the tested operation at that time, not free entitlement, quota, vision, PDF, audio, function calling, or other untested capabilities.
 
-Allowed classification values:
+Capability evidence must have provenance, confidence, and freshness.
 
-- free_verified
-- free_quota_limited
-- trial_limited
-- paid
-- unknown
-- deprecated
-- disabled
+## 5. Billing classification and FREE_ONLY
 
-Zero model-token price alone does not establish a free account.
+Keep these classifications:
+- `free_verified`
+- `free_quota_limited`
+- `trial_limited`
+- `paid`
+- `unknown`
+- `deprecated`
+- `disabled`
 
-A successful discovery request does not establish available quota.
+Evaluate eligibility for the pair `ProviderConnection + ProviderModelDefinition`.
 
-An unknown or paid model is excluded from FREE_ONLY routing.
+FREE_ONLY fails closed and admits only current, high-confidence `free_verified` or `free_quota_limited` access with verified entitlement for that specific pair, no unprotected paid overage, and sufficient or safely hard-blocked applicable quota.
 
-No automatic paid fallback is permitted.
+A zero token price, `:free` suffix, public free listing, successful discovery/test, owner-entered free label, trial balance, or missing billing/quota information is not sufficient.
 
-## 7. Capability registry
+`trial_limited`, paid, unknown, stale, low-confidence, and unknown-overage evidence are excluded.
+
+Never silently fall back to a billable path when free capacity is exhausted or unknown.
+
+Legacy Registry v2 `billingTier: 'free'` and suffix-based inference remain preserved for audit/rollback but map to `unknown` for FREE_ONLY until independently re-verified.
+
+## 6. Capability registry
 
 Represent capabilities independently from model names.
 
-Initial capability dimensions:
+Initial dimensions:
+- textChat, multilingual, ArabicQuality, reasoning
+- vision, documentUnderstanding, pdf, ocr
+- audioInput, audioOutput
+- embeddings, reranking
+- functionCalling, structuredOutput
+- longContext, coding, translation, summarization
 
-- textChat
-- multilingual
-- ArabicQuality
-- reasoning
-- vision
-- documentUnderstanding
-- pdf
-- ocr
-- audioInput
-- audioOutput
-- embeddings
-- reranking
-- functionCalling
-- structuredOutput
-- longContext
-- coding
-- translation
-- summarization
+Provider-declared capabilities must be distinguished from tested capabilities and measured quality.
 
-Provider metadata can establish supported modalities and declared
-features.
+Measured quality, especially Arabic quality, must come from RxORA evaluation tests rather than assumptions based on model names.
 
-Measured quality, particularly Arabic quality, must come from
-RxORA evaluation tests rather than assumptions based on model names.
+Unknown capabilities remain unknown and cannot satisfy required-capability filters.
 
-Unknown capabilities remain unknown.
+## 7. Provider adapters
 
-## 8. Provider adapters
-
-Each adapter owns:
-
-- fixed base URL
-- credential verification
-- model discovery
-- catalog pagination
-- pricing parsing
-- account usage parsing
-- quota parsing
-- reset-time parsing
-- provider-specific error classification
-- chat completion format
-- provider-specific request headers
+Each fixed backend adapter owns:
+- fixed base URL and provider credential verification
+- model discovery and catalog pagination
+- pricing and account-entitlement evidence parsing
+- quota/reset parsing and provider-specific error classification
+- chat completion format and provider-specific request headers
 
 No arbitrary base URL field is accepted from the owner interface.
 
-## 9. Quota model
+Provider APIs and public documentation are evidence sources, not permission to assume account-level free access.
 
-Quota records must identify:
+## 8. Quota model
 
-- providerConnectionId
-- scope
-- limitType
-- unit
-- window
-- remaining
-- resetAt
-- source
-- confidence
-- updatedAt
+A ProviderQuota record is the canonical latest upstream observation for one identifiable provider quota bucket.
 
-Possible scopes:
+It includes:
+- opaque bucket ID, provider, scope type, typed `scopeRef` (connection, verified principal, provider model definition, connection-model access pair, or provider scope)
+- limit type, unit, window, limit, remaining, resetAt; unavailable values remain explicitly unknown/null
+- source, observedAt, expiresAt/freshness policy, confidence
 
-- key
-- account
-- organization
-- project
-- model
+Scopes may be key, model, account, organization, project, workspace, or provider-specific.
 
-Possible units:
+Typed scope references must distinguish a credential connection, verified principal, provider model definition, or connection/model-access pair.
 
-- requests
-- tokens
-- neurons
-- credits
+Multiple connections may bind to one shared bucket only when the provider confirms that quota scope. Do not infer shared quota merely because provider names match.
 
-Possible windows:
+The generalized typed subject-to-quota-bucket binding must allow ProviderConnection-, ProviderPrincipal-, ProviderModelDefinition-, and ConnectionModelAccess-specific scopes. Model-scoped buckets must bind to the exact model definition or connection/model-access pair they describe. The router checks every applicable bucket for the candidate connection/model.
 
-- minute
-- hour
-- day
-- month
-- unknown
+Unknown scope or stale observations remain unknown; they are never unlimited or sufficient by assumption. They block FREE_ONLY admission. They do not alone prove that a paid candidate has no capacity, but any paid attempt requires explicit owner enablement, permitted billing policy, and the independent RxORA local safety limits.
 
-Missing reset information must remain unknown.
+## 9. Atomic reservations and cooldowns
 
-## 10. Atomic reservations
+Keep upstream ProviderQuota observations separate from RxORA QuotaReservation records and existing RxORA internal daily/minute limits.
 
-Quota reservations must execute through the Durable Object
-coordination layer.
+Reservations across all applicable shared buckets must be checked and committed atomically in the existing Durable Object coordination layer.
 
-A reservation must be checked and committed atomically.
+Reservations require an idempotency identity, reserved units, expiry, and lifecycle state: `pending`, `dispatching`, `committed`, `released`, `expired`, or `uncertain`.
 
-Do not assume upstream quota is perfectly synchronized with
-RxORA's local reservation counters.
+All applicable reservations must transition from `pending` to `dispatching` atomically before an upstream request begins. The durable `dispatching` marker is the boundary after which the request may have reached the provider. A crash while dispatching must be recovered as `uncertain`, never automatically released or resent unless the provider adapter proves retry idempotency.
 
-Provider-reported usage and RxORA reservations must be tracked
-as distinct measurements.
+Retries must not double-reserve. A timeout or lost response after dispatch must remain `uncertain`, not be automatically released. Reconcile ambiguous attempts against provider usage evidence or retain them conservatively until the applicable quota window safely expires. Idempotency retention must cover the supported retry/replay period and applicable quota window.
 
-## 11. Intelligent routing
+Do not make network calls inside `transactionSync()`.
+
+Apply cooldown at the narrowest scope supported by provider error semantics.
+
+A key-scoped 429 must not block unrelated verified connections. An account/project-scoped 429 must block all connections bound to that quota bucket.
+
+Unresolved error scope remains explicit and conservative. Provider name alone is not a quota or cooldown identity.
+
+## 10. Intelligent routing
 
 Use deterministic task classification first.
 
-Routing order:
+Candidate order:
+1. task compatibility and required capability evidence
+2. FREE_ONLY / billing eligibility
+3. connection and model access health
+4. all applicable quota buckets and local reservations
+5. model test status and measured quality
+6. language support and context capacity
+7. latency, failure history, cooldown, and reset information
 
-1. task compatibility
-2. billing eligibility
-3. connection health
-4. quota availability
-5. model test status
-6. measured quality
-7. language support
-8. context capacity
-9. latency
-10. failure history
-11. cooldown and reset information
-
-A model requiring vision cannot be selected for unsupported
-image input.
-
-A non-chat model cannot enter the chat candidate list.
+A model requiring vision cannot be selected for unsupported image input. A non-chat model cannot enter a chat candidate list.
 
 No extra routing-model API call is required for basic classification.
 
-## 12. Streaming
+## 11. Streaming
 
 The current gateway uses non-streaming chat completion.
 
-Streaming support is a separate capability.
+Streaming support is separate.
 
-Once output has been committed to the user, a fallback must not
-silently duplicate or splice a second provider response.
+Once output has been committed to the user, fallback must not silently duplicate or splice a second provider response.
 
-## 13. Subscription compatibility
+## 12. Subscription compatibility
 
 The architecture may carry future entitlement and budget metadata.
 
-Phase 3.13.8 does not implement:
+Phase 3.13.8 does not implement Free/Plus/Pro subscription plans, Telegram Stars, payment transactions, subscription pricing, or commercial usage limits.
 
-- Free subscription plans
-- Plus plans
-- Pro plans
-- Telegram Stars
-- payment transactions
-- subscription pricing
-- commercial usage limits
+Premium access remains server-side and must not be inferred from frontend state.
 
-Premium access remains server-side and must not be inferred
-from frontend state.
+## 13. Migration and release gates
 
-## 14. Decision summary
+Registry v2 remains readable throughout migration.
 
-Keep the existing Durable Object.
+Preserve encrypted legacy credentials and decrypt only inside the Worker.
 
-Separate credentials, model catalog, quotas and router policy
-as logical records.
+Group only exact matching provider credentials using the versioned keyed fingerprint.
 
-Preserve Registry v2 throughout the migration window.
+Do not guess principal identity.
 
-Do not introduce a new schema migration merely to rename or
-restructure existing data.
+Create one ProviderModelDefinition per exact provider/model pair and ConnectionModelAccess per verified connection/model pair.
+
+Keep unknown availability, billing, capability, and quota evidence unknown.
+
+Preserve legacy data and make migration idempotent and rollback-safe.
+
+Production migration remains blocked until the separate backup, logical snapshot, staging, rollback, and owner-authorization gates in `MIGRATION-AND-RECOVERY-PLAN.md` are demonstrably satisfied.
+
+A downloaded export archive alone is not a restore-verified backup.
+
+No deployment or production data mutation is authorized by this ADR.
+
+## 14. Decision status
+
+The earlier one-connection-per-provider-account, connection-scoped model catalog, and connection-only quota-key proposals are superseded by this ADR and the detailed Phase 3.13.8-B contract.
+
+The design is technically aligned, and the project owner explicitly accepted it on 2026-12-10. Implementation planning and a separate reviewed code PR are authorized. Production data mutation, Durable Object migration, secret changes, Worker deployment, and traffic changes remain subject to independent review and explicit authorization.
+
+Implementation must not start until that decision gate is satisfied.
