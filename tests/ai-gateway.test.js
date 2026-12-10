@@ -152,9 +152,105 @@ test('owner authorization list accepts numeric IDs only', () => {
 
 test('only fixed HTTPS provider definitions are accepted; arbitrary URLs are rejected', () => {
   assert.equal(PROVIDERS.openrouter.baseUrl, 'https://openrouter.ai/api/v1');
+  assert.equal(PROVIDERS.zai.baseUrl, 'https://api.z.ai/api/paas/v4');
+  assert.equal(PROVIDERS.cloudflare.baseUrl, 'https://api.cloudflare.com/client/v4/accounts');
   assert.equal(validateModelInput({ provider: 'groq', label: 'Primary', modelId: 'llama-3.3-70b-versatile', apiKey: 'secret-key-test-value' }).provider, 'groq');
+  assert.equal(validateModelInput({ provider: 'cloudflare', label: 'Cloudflare', modelId: '@cf/zai-org/glm-4.7-flash', apiKey: 'cloudflare-test-token' }).provider, 'cloudflare');
+  assert.throws(() => validateModelInput({ provider: 'cloudflare', label: 'Bad URL', modelId: 'https://evil.example/model', apiKey: 'cloudflare-test-token' }), /model_id_invalid/);
   assert.throws(() => validateModelInput({ provider: 'custom', label: 'Custom', modelId: 'model', apiKey: 'secret-key-test-value' }), /provider_not_supported/);
   assert.throws(() => validateModelInput({ provider: 'openai', label: 'Bad', modelId: 'bad model id', apiKey: 'secret-key-test-value' }), /model_id_invalid/);
+});
+
+test('Z.AI GLM Flash probe uses the fixed OpenAI-compatible endpoint', async () => {
+  const env = makeEnv();
+  const originalFetch = globalThis.fetch;
+  let requestedUrl = '';
+  let requestedBody = null;
+  globalThis.fetch = async (url, init) => {
+    requestedUrl = String(url);
+    requestedBody = JSON.parse(init.body);
+    return new Response(JSON.stringify({ choices: [{ finish_reason: 'stop', message: { content: 'RXORA_OK' } }] }), { status: 200 });
+  };
+  try {
+    await saveAndTestModel(env, {
+      provider: 'zai', label: 'GLM-4.7 Flash', modelId: 'glm-4.7-flash', billingTier: 'free'
+    });
+    assert.equal(requestedUrl, 'https://api.z.ai/api/paas/v4/chat/completions');
+    assert.equal(requestedBody.model, 'glm-4.7-flash');
+  } finally { globalThis.fetch = originalFetch; }
+});
+
+test('Cloudflare Workers AI probe resolves only the configured account-scoped endpoint', async () => {
+  const accountId = '0123456789abcdef0123456789abcdef';
+  const env = makeEnv({ CLOUDFLARE_ACCOUNT_ID: accountId });
+  const originalFetch = globalThis.fetch;
+  let requestedUrl = '';
+  let requestedBody = null;
+  globalThis.fetch = async (url, init) => {
+    requestedUrl = String(url);
+    requestedBody = JSON.parse(init.body);
+    return new Response(JSON.stringify({ choices: [{ finish_reason: 'stop', message: { content: 'RXORA_OK' } }] }), { status: 200 });
+  };
+  try {
+    await saveAndTestModel(env, {
+      provider: 'cloudflare', label: 'Cloudflare Z.AI GLM-4.7 Flash',
+      modelId: '@cf/zai-org/glm-4.7-flash', billingTier: 'free'
+    });
+    assert.equal(
+      requestedUrl,
+      'https://api.cloudflare.com/client/v4/accounts/' + accountId + '/ai/v1/chat/completions'
+    );
+    assert.equal(requestedBody.model, '@cf/zai-org/glm-4.7-flash');
+  } finally { globalThis.fetch = originalFetch; }
+});
+
+
+test('Cloudflare model presets exclude the deprecated Nemotron 3 120B model', () => {
+  const source = readFileSync(
+    new URL('../miniapp/src/App.tsx', import.meta.url),
+    'utf8'
+  );
+  const start = source.indexOf('const AI_MODEL_PRESETS:');
+  const end = source.indexOf('type AdminRecords', start);
+
+  assert.ok(start >= 0 && end > start, 'AI model preset block must exist');
+
+  const presetBlock = source.slice(start, end);
+
+  assert.ok(
+    presetBlock.includes('@cf/qwen/qwen3.8-27b'),
+    'Current Qwen 3.8 27B preset must exist'
+  );
+  assert.equal(
+    presetBlock.includes('@cf/nvidia/nemotron-3-120b-a12b'),
+    false,
+    'Deprecated Nemotron 3 120B must not be offered'
+  );
+});
+
+test('Cloudflare Workers AI refuses missing account ID before making an upstream request', async () => {
+  const env = makeEnv();
+  const originalFetch = globalThis.fetch;
+  let upstreamCalled = false;
+  globalThis.fetch = async () => {
+    upstreamCalled = true;
+    throw new Error('Unexpected upstream request without account ID');
+  };
+  try {
+    const save = await aiGatewayWorker.fetch(ownerRequest('/owner/models/save', {
+      provider: 'cloudflare', label: 'Cloudflare Llama',
+      modelId: '@cf/zai-org/glm-4.7-flash',
+      billingTier: 'free', accessTier: 'free', apiKey: 'cloudflare-test-token-123456'
+    }), env);
+    assert.equal(save.status, 200);
+    const { model } = await save.json();
+    const response = await aiGatewayWorker.fetch(ownerRequest('/owner/models/test', { id: model.id }), env);
+    assert.equal(response.status, 200);
+    const tested = await response.json();
+    assert.equal(tested.ok, false);
+    assert.equal(tested.errorCode, 'cloudflare_account_id_not_configured');
+    assert.equal(upstreamCalled, false);
+  } finally { globalThis.fetch = originalFetch; }
 });
 
 test('free classification is strict and does not trust a client-supplied tier', () => {

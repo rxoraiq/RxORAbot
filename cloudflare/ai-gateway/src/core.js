@@ -8,7 +8,9 @@ export const PROVIDERS = Object.freeze({
   deepseek: Object.freeze({ label: 'DeepSeek', baseUrl: 'https://api.deepseek.com/v1' }),
   openrouter: Object.freeze({ label: 'OpenRouter', baseUrl: 'https://openrouter.ai/api/v1' }),
   together: Object.freeze({ label: 'Together AI', baseUrl: 'https://api.together.xyz/v1' }),
-  mistral: Object.freeze({ label: 'Mistral AI', baseUrl: 'https://api.mistral.ai/v1' })
+  mistral: Object.freeze({ label: 'Mistral AI', baseUrl: 'https://api.mistral.ai/v1' }),
+  zai: Object.freeze({ label: 'Z.AI', baseUrl: 'https://api.z.ai/api/paas/v4' }),
+  cloudflare: Object.freeze({ label: 'Cloudflare Workers AI', baseUrl: 'https://api.cloudflare.com/client/v4/accounts' })
 });
 
 const encoder = new TextEncoder();
@@ -122,7 +124,10 @@ export function validateModelInput(input, { requireApiKey = true } = {}) {
   const label = String(input.label || '').trim();
   assert(label.length >= 1 && label.length <= 60, 'model_label_invalid');
   const modelId = String(input.modelId || '').trim();
-  assert(modelId.length >= 1 && modelId.length <= 120 && /^[A-Za-z0-9._:/-]+$/.test(modelId), 'model_id_invalid');
+  const validModelId = provider === 'cloudflare'
+    ? /^@cf\/[A-Za-z0-9._:/-]{1,115}$/.test(modelId)
+    : /^[A-Za-z0-9._:/-]{1,120}$/.test(modelId);
+  assert(modelId.length >= 1 && modelId.length <= 120 && validModelId, 'model_id_invalid');
   const apiKey = typeof input.apiKey === 'string' ? input.apiKey.trim() : '';
   if (requireApiKey) assert(apiKey.length >= 8 && apiKey.length <= 1024 && !/[\r\n]/.test(apiKey), 'api_key_invalid');
   else if (apiKey) assert(apiKey.length >= 8 && apiKey.length <= 1024 && !/[\r\n]/.test(apiKey), 'api_key_invalid');
