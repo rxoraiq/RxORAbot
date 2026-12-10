@@ -1,0 +1,36 @@
+{
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "rxora-ai-gateway",
+  "main": "src/index.js",
+  "compatibility_date": "2026-12-10",
+  "workers_dev": true,
+  "observability": {
+    "enabled": true
+  },
+  "vars": {
+    "APP_ORIGIN": "https://app9244204074.tgcloud.ai",
+    "TELEGRAM_BOT_ID": "9244204074"
+  },
+  "durable_objects": {
+    "bindings": [
+      {
+        "name": "AI_REGISTRY",
+        "class_name": "AIRegistry"
+      }
+    ]
+  },
+  "migrations": [
+    {
+      "tag": "v1",
+      "new_sqlite_classes": [
+        "AIRegistry"
+      ]
+    }
+  ],
+  "secrets": {
+    "required": [
+      "OWNER_TELEGRAM_IDS",
+      "VAULT_ENCRYPTION_KEY"
+    ]
+  }
+}

@@ -10,6 +10,7 @@ import {
   Copy, Trash2, ExternalLink, Smartphone, Stethoscope, FilePlus2, Maximize2
 } from 'lucide-react';
 import { callEndpoint } from './serverless';
+import { checkAiGatewayHealth, callAiGateway, callAiChat, revokeAiChatConsent, AI_CHAT_PRIVACY_POLICY_VERSION } from './aiGateway';
 import { isLocalPreviewRuntime, telegramApp } from './telegram';
 import MedicalCalculationWorkspace, { type CalculationHistoryEntry } from './MedicalCalculationWorkspace';
 
@@ -32,6 +33,20 @@ type Profile = {
 };
 type Billing = { plans: Plan[]; subscription: Profile['subscription']; isOwner: boolean; pricesPending: boolean };
 type AdminOverview = Record<string, number>;
+type AIProviderId = 'openai' | 'groq' | 'deepseek' | 'openrouter' | 'together' | 'mistral';
+type AIModelSummary = {
+  id: string; provider: AIProviderId; providerLabel: string; label: string; modelId: string; costTier: 'free' | 'paid'; allowedByPolicy: boolean;
+  active: boolean; isDefault: boolean; keyConfigured: boolean;
+  lastTest: { ok: boolean; latencyMs: number | null; checkedAt: string | null; errorCode: string | null } | null;
+};
+const AI_PROVIDER_OPTIONS: Array<{id:AIProviderId;label:string;example:string}> = [
+  {id:'openai',label:'OpenAI',example:'gpt-4.1-mini'},
+  {id:'groq',label:'Groq',example:'llama-3.3-70b-versatile'},
+  {id:'deepseek',label:'DeepSeek',example:'deepseek-chat'},
+  {id:'openrouter',label:'OpenRouter',example:'openrouter/free'},
+  {id:'together',label:'Together AI',example:'meta-llama/Llama-3.3-70B-Instruct-Turbo'},
+  {id:'mistral',label:'Mistral AI',example:'mistral-small-latest'}
+];
 type AdminRecords = {
   subscriptions: Array<{id:number;tgId:number;planSlug:string;status:string;source:string;startsAt:number;endsAt:number;autoRenew:boolean;telegramChargeId:string|null}>;
   plans: Plan[];
@@ -40,6 +55,7 @@ type AdminRecords = {
 };
 type EmojiAsset = {id:number;customEmojiId:string;fallbackEmoji:string;label:string;stickerSetName:string|null;active:boolean;createdAt:number};
 type FilePreview = { file: File; url: string; id: string };
+type AIChatMessage = { role: 'user' | 'assistant'; content: string; modelId?: string; fallbackUsed?: boolean };
 
 const copy = {
   en: {
@@ -241,7 +257,21 @@ export default function App() {
   const [loading,setLoading] = useState(true);
   const [error,setError] = useState('');
   const [notice,setNotice] = useState('');
-  const [ownerTab,setOwnerTab] = useState<'operations'|'plans'|'payments'|'codes'|'emoji'>('operations');
+  const [ownerTab,setOwnerTab] = useState<'operations'|'plans'|'payments'|'codes'|'emoji'|'ai'>('operations');
+  const [aiModels,setAiModels] = useState<AIModelSummary[]>([]);
+  const [aiGatewayStatus,setAiGatewayStatus] = useState<'unknown'|'online'|'offline'>('unknown');
+  const [aiGatewayError,setAiGatewayError] = useState('');
+  const [aiGatewayNotice,setAiGatewayNotice] = useState('');
+  const [aiBusy,setAiBusy] = useState(false);
+  const [allowPaidModels,setAllowPaidModels] = useState(false);
+  const [chatMessages,setChatMessages] = useState<AIChatMessage[]>([]);
+  const [chatInput,setChatInput] = useState('');
+  const [chatBusy,setChatBusy] = useState(false);
+  const [chatConsent,setChatConsent] = useState(false);
+  const [chatError,setChatError] = useState('');
+  const [aiProvider,setAiProvider] = useState<AIProviderId>('openrouter');
+  const [aiModelLabel,setAiModelLabel] = useState('OpenRouter Free');
+  const [aiModelId,setAiModelId] = useState('openrouter/free');
   const [selectedFiles,setSelectedFiles] = useState<File[]>([]);
   const [filePreviews,setFilePreviews] = useState<FilePreview[]>([]);
   const [calculationHistory,setCalculationHistory] = useState<CalculationHistoryEntry[]>([]);
@@ -463,7 +493,7 @@ export default function App() {
       if(tg?.isVersionAtLeast?.('7.10'))bottom.hasShineEffect=true;
       bottom.show().enable().onClick(onClick);
     }else bottom.offClick(onClick).hide();
-    return()=>bottom.offClick(onClick).hide();
+    return()=>{ bottom.offClick(onClick).hide(); };
   },[page,selectedPlan,billing,autoRenew,lang,profile?.premiumEmojiId]);
 
   function tap(){tg?.HapticFeedback?.selectionChanged();}
@@ -560,6 +590,97 @@ export default function App() {
       ]);
       setAdminStats(stats);setAdminRecords(records);setEmojiAssets(emojis);
     }catch(e:any){setError(e.message||t.error);}finally{setWorking(false);}
+  }
+  async function reloadAiModelList(){
+    const result=await callAiGateway<{models:AIModelSummary[];allowPaidModels:boolean}>('/owner/models/list');
+    setAiModels(Array.isArray(result.models)?result.models:[]);
+    setAllowPaidModels(result.allowPaidModels===true);
+  }
+  async function updatePaidModelsPolicy(enabled:boolean){
+    if(!isOwner||demoMode)return;
+    if(enabled&&!window.confirm(rtl?'تفعيل النماذج المدفوعة قد يسبب تكاليف من المزوّد. هل توافقين؟':'Enabling paid models can incur provider charges. Continue only if you accept those charges.'))return;
+    setAiBusy(true);setAiGatewayError('');setAiGatewayNotice('');
+    try{
+      await callAiGateway('/owner/policy/paid',{enabled});
+      await reloadAiModelList();
+      setAiGatewayNotice(enabled?(rtl?'تم السماح اليدوي بالنماذج المدفوعة. لن تدخل في التحويل الاحتياطي.':'Paid models manually enabled. They will never be used as automatic fallbacks.'):(rtl?'تم منع النماذج المدفوعة وتعطيلها.':'Paid models blocked and deactivated.'));
+    }catch(e:any){setAiGatewayError(e.message||'Could not update the cost policy.');}
+    finally{setAiBusy(false);}
+  }
+  async function sendChatMessage(){
+    const text=chatInput.trim();
+    if(!text||!chatConsent||chatBusy)return;
+    const outgoing=[...chatMessages,{role:'user' as const,content:text}].slice(-8);
+    setChatMessages(outgoing);setChatInput('');setChatBusy(true);setChatError('');
+    try{
+      const result=await callAiChat<{reply:string;provider:string;modelId:string;resolvedModelId:string;costTier:'free'|'paid';fallbackUsed:boolean}>({consent:{accepted:true,policyVersion:AI_CHAT_PRIVACY_POLICY_VERSION},messages:outgoing.filter(item=>item.role==='user').map(item=>({role:'user' as const,content:item.content}))});
+      setChatMessages([...outgoing,{role:'assistant' as const,content:result.reply,modelId:result.resolvedModelId||result.modelId,fallbackUsed:result.fallbackUsed}].slice(-10));
+    }catch(e:any){setChatMessages(chatMessages);setChatInput(text);setChatError(e.message||'AI service is unavailable.');}
+    finally{setChatBusy(false);}
+  }
+
+  async function refreshAiModels(){
+    if(!isOwner)return;setAiBusy(true);setAiGatewayError('');setAiGatewayNotice('');
+    try{
+      const health=await checkAiGatewayHealth();
+      if(health.status!=='ok')throw new Error('AI Gateway health check failed.');
+      setAiGatewayStatus('online');
+      await reloadAiModelList();
+    }catch(e:any){setAiGatewayStatus('offline');setAiGatewayError(e.message||'AI Gateway is unavailable.');}
+    finally{setAiBusy(false);}
+  }
+  async function saveAiModel(form:HTMLFormElement){
+    if(!isOwner||demoMode)return;const data=new FormData(form);setAiBusy(true);setAiGatewayError('');setAiGatewayNotice('');
+    try{
+      await callAiGateway('/owner/models/save',{
+        provider:String(data.get('provider')||aiProvider),
+        label:String(data.get('label')||aiModelLabel),
+        modelId:String(data.get('modelId')||aiModelId),
+        apiKey:String(data.get('apiKey')||'')
+      });
+      const keyInput=form.elements.namedItem('apiKey') as HTMLInputElement|null;
+      if(keyInput)keyInput.value='';
+      setAiGatewayNotice(rtl?'تم حفظ النموذج والمفتاح بصورة مشفّرة. اختبري الاتصال قبل التفعيل.':'Model saved and its key encrypted. Test the connection before activation.');
+      await reloadAiModelList();
+    }catch(e:any){setAiGatewayError(e.message||'Could not save model.');}
+    finally{setAiBusy(false);}
+  }
+  async function testAiModel(id:string){
+    setAiBusy(true);setAiGatewayError('');setAiGatewayNotice('');
+    try{
+      const result=await callAiGateway<{ok:boolean;latencyMs:number;errorCode:string|null}>('/owner/models/test',{id});
+      await reloadAiModelList();
+      setAiGatewayNotice(result.ok
+        ? (rtl?`نجح الاختبار · ${result.latencyMs} ms`:`Connection test passed · ${result.latencyMs} ms`)
+        : (rtl?`فشل الاختبار: ${result.errorCode||'خطأ غير محدد'}`:`Test failed: ${result.errorCode||'unknown error'}`));
+    }catch(e:any){setAiGatewayError(e.message||'Model test failed.');}
+    finally{setAiBusy(false);}
+  }
+  async function setAiModelDefault(id:string){
+    setAiBusy(true);setAiGatewayError('');setAiGatewayNotice('');
+    try{await callAiGateway('/owner/models/default',{id});await reloadAiModelList();setAiGatewayNotice(rtl?'تم تعيين النموذج الافتراضي.':'Default model updated.');}
+    catch(e:any){setAiGatewayError(e.message||'Could not set default model.');}
+    finally{setAiBusy(false);}
+  }
+  async function clearAiModelDefault(id:string){
+    setAiBusy(true);setAiGatewayError('');setAiGatewayNotice('');
+    try{await callAiGateway('/owner/models/clear-default',{id});await reloadAiModelList();setAiGatewayNotice(rtl?'تم إلغاء تعيين النموذج الافتراضي.':'Default model cleared.');}
+    catch(e:any){setAiGatewayError(e.message||'Could not clear default model.');}
+    finally{setAiBusy(false);}
+  }
+  async function toggleAiModel(model:AIModelSummary){
+    setAiBusy(true);setAiGatewayError('');setAiGatewayNotice('');
+    try{await callAiGateway('/owner/models/toggle',{id:model.id,active:!model.active});await reloadAiModelList();setAiGatewayNotice(rtl?'تم تحديث حالة النموذج.':'Model status updated.');}
+    catch(e:any){setAiGatewayError(e.message||'Could not update model.');}
+    finally{setAiBusy(false);}
+  }
+  async function deleteAiModel(model:AIModelSummary){
+    const prompt=rtl?'حذف هذا النموذج ومفتاحه المشفّر؟':'Delete this model and its encrypted key?';
+    if(!window.confirm(prompt))return;
+    setAiBusy(true);setAiGatewayError('');setAiGatewayNotice('');
+    try{await callAiGateway('/owner/models/delete',{id:model.id});await reloadAiModelList();setAiGatewayNotice(rtl?'تم حذف النموذج.':'Model deleted.');}
+    catch(e:any){setAiGatewayError(e.message||'Could not delete model.');}
+    finally{setAiBusy(false);}
   }
   async function updatePlan(plan:Plan,form:HTMLFormElement){
     const data=new FormData(form);setWorking(true);setError('');
@@ -726,10 +847,19 @@ export default function App() {
           </>}
 
           {page==='assistant'&&<section className="assistant-shell glass">
-            <div className="assistant-head"><div className="assistant-emblem"><img src="/brand/rxora-mark.png" alt=""/></div><div><div className="eyebrow">RXORA AI</div><h1>{t.assistant}</h1><small className="status-pill pending"><span/>{rtl?'قيد الإعداد':'Setup pending'}</small></div><button className="icon-button" onClick={()=>navigate('clinical')}><ShieldCheck size={18}/></button></div>
-            <div className="assistant-conversation"><div className="assistant-orbit"><img src="/brand/rxora-mark.png" alt=""/></div><h2>{rtl?'مساعدك الدوائي الذكي':'Your medication companion'}</h2><p>{t.assistantHint}</p><div className="suggestion-row"><button disabled>{rtl?'شرح وصفة':'Explain a prescription'}</button><button disabled>{rtl?'فهم مصطلح دوائي':'Explain a drug term'}</button></div></div>
-            <div className="assistant-compose"><button disabled aria-label="Attach"><Plus/></button><input disabled placeholder={t.assistantPlaceholder}/><button disabled className="send-button"><ArrowRight/></button></div>
-            <p className="micro-note centered">{rtl?'لن تظهر إجابة وهمية قبل ربط الخدمة.':'No mock AI replies are shown before the service is connected.'}</p>
+            <div className="assistant-head"><div className="assistant-emblem"><img src="/brand/rxora-mark.png" alt=""/></div><div><div className="eyebrow">RXORA AI</div><h1>{t.assistant}</h1><small className="status-pill pending"><span/>{rtl?'معلومات تعليمية عامة':'General education only'}</small></div><button className="icon-button" onClick={()=>navigate('clinical')}><ShieldCheck size={18}/></button></div>
+            <div className="assistant-chat-warning"><b>{rtl?'تنبيه الخصوصية والسلامة':'Privacy and safety notice'}</b><p>{rtl?'تُرسل رسائلك إلى OpenRouter ومزوّد النموذج الذي يختاره. لا تكتبي اسم المريض أو رقم هاتفه أو رقمه الطبي أو أي معلومة تكشف هويته، ولا ترسلي وصفات أو صور سجلات مرضى.':'Your messages are sent to OpenRouter and the upstream model provider selected for the request. Do not enter patient names, phone numbers, medical record numbers, identifying details, prescription images, or patient records.'}</p><p>{rtl?'المساعد للتثقيف العام فقط. لا يشخّص ولا يصف علاجاً ولا يحدد جرعات أو يفحص التداخلات بصورة سريرية معتمدة.':'This assistant is for general education only. It does not diagnose, prescribe, determine doses, or provide clinically validated interaction checks.'}</p></div>
+            <label className="assistant-chat-consent"><input type="checkbox" checked={chatConsent} onChange={e=>{const accepted=e.target.checked;setChatConsent(accepted);setChatError('');if(!accepted)void revokeAiChatConsent().catch((error:any)=>setChatError(error.message||'Could not revoke consent.'));}}/><span>{rtl?'أوافق على إرسال الرسائل إلى مزوّد ذكاء اصطناعي خارجي للتثقيف العام. لن أرسل بيانات مرضى أو معلومات تعريفية. يخزّن RxORA رقم حساب Telegram وإصدار الموافقة ووقت قبولها فقط، ولا يخزن نص المحادثة. إلغاء التحديد يسحب الموافقة ويحذف سجلها.':'I agree to send my messages to an external AI provider for general education. I will not submit patient records or identifying details. RxORA stores only my Telegram account ID, policy version, and acceptance time—not chat text. Unchecking revokes consent and deletes that record.'}</span></label>
+            <div className="assistant-chat-messages" aria-live="polite">
+              {chatMessages.length===0?<div className="assistant-chat-empty"><Bot size={28}/><b>{rtl?'اسأل عن مفهوم دوائي أو طبي عام':'Ask about a general medical or medication concept'}</b><small>{rtl?'مثال: ما الفرق بين المضاد الحيوي ومضاد الالتهاب؟':'Example: What is the difference between an antibiotic and an anti-inflammatory medicine?'}</small></div>:chatMessages.map((message,index)=><div className={`assistant-chat-message ${message.role}`} key={`${index}-${message.role}`}><small>{message.role==='user'?(rtl?'أنت':'You'):'RxORA AI'}{message.role==='assistant'&&message.modelId?` · ${message.modelId}`:''}</small><p>{message.content}</p>{message.fallbackUsed&&<em>{rtl?'تم استخدام نموذج مجاني احتياطي':'A free fallback model was used'}</em>}</div>)}
+              {chatBusy&&<div className="assistant-chat-message assistant"><small>RxORA AI</small><p>{rtl?'يجري إعداد الإجابة…':'Preparing an answer…'}</p></div>}
+            </div>
+            {chatError&&<div className="ai-message error" role="alert">{chatError}</div>}
+            <form className="assistant-chat-compose" onSubmit={e=>{e.preventDefault();void sendChatMessage();}}>
+              <textarea value={chatInput} onChange={e=>setChatInput(e.target.value)} maxLength={2000} rows={2} disabled={!chatConsent||chatBusy} placeholder={rtl?'اكتب سؤالاً تعليمياً عاماً…':'Write a general educational question…'}/>
+              <button className="send-button" type="submit" disabled={!chatConsent||chatBusy||!chatInput.trim()} aria-label={rtl?'إرسال':'Send'}>{chatBusy?<RotateCcw size={18}/>:<ChevronRight size={18}/>}</button>
+            </form>
+            <p className="micro-note centered">{rtl?'لا يحفظ RxORA نص المحادثة. يُحفظ رقم الحساب وإصدار الموافقة ووقت قبولها فقط، ويحذف سجل الموافقة عند إلغائها. قد يعالج مزوّد النموذج الرسائل أو يحتفظ بها وفق شروطه. المعلومات ليست تشخيصاً أو وصفة علاجية.':'RxORA does not store chat text. It stores only the Telegram account ID, policy version, and acceptance timestamp, and deletes that consent record when revoked. The upstream provider may process or retain messages under its own terms. This is not diagnosis or prescribing.'}</p>
           </section>}
 
           {page==='scan'&&<section className="content-panel glass">
@@ -914,13 +1044,51 @@ export default function App() {
 
           {page==='admin'&&isOwner&&<section className="content-panel glass owner-panel">
             <div className="eyebrow"><ShieldCheck size={14}/> OWNER ONLY</div><h1>{t.ownerTitle}</h1><p>{t.ownerHint}</p>
-            <div className="owner-tabs">{(['operations','plans','payments','codes','emoji'] as const).map(tab=><button className={ownerTab===tab?'active':''} key={tab} onClick={()=>{setOwnerTab(tab);void refreshOwner();}}>{t[tab==='operations'?'operationsTab':tab==='plans'?'plansTab':tab==='payments'?'paymentsTab':tab==='codes'?'codesTab':'emojiTab']}</button>)}</div>
-            <button className="refresh-button" disabled={working} onClick={refreshOwner}><Activity size={15}/>{t.refresh}</button>
+            <div className="owner-tabs">{(['operations','plans','payments','codes','emoji','ai'] as const).map(tab=><button className={ownerTab===tab?'active':''} key={tab} onClick={()=>{setOwnerTab(tab);if(tab==='ai')void refreshAiModels();else void refreshOwner();}}>{tab==='ai'?(rtl?'نماذج الذكاء الاصطناعي':'AI models'):t[tab==='operations'?'operationsTab':tab==='plans'?'plansTab':tab==='payments'?'paymentsTab':tab==='codes'?'codesTab':'emojiTab']}</button>)}</div>
+            <button className="refresh-button" disabled={working||aiBusy} onClick={()=>ownerTab==='ai'?void refreshAiModels():void refreshOwner()}><Activity size={15}/>{t.refresh}</button>
             {ownerTab==='operations'&&<div className="admin-stats">{Object.entries(adminStats||{}).map(([key,value])=><div className="admin-stat glass" key={key}><small>{key.replace(/([A-Z])/g,' $1')}</small><strong>{String(value)}</strong></div>)}</div>}
             {ownerTab==='plans'&&<div className="admin-plan-list">{(adminRecords?.plans||plans).map(plan=><form className="admin-plan glass" key={plan.slug} onSubmit={e=>{e.preventDefault();void updatePlan(plan,e.currentTarget);}}><b>{planName(plan,lang)} <small>({plan.slug})</small></b><label>{t.planPrice}<input name="priceStars" type="number" min="1" max="10000" defaultValue={plan.priceStars??''} placeholder="TBD"/></label><label>{t.duration}<input name="durationValue" type="number" min="1" max="1200" defaultValue={plan.durationValue||''}/></label>{plan.slug==='custom'&&<div className="admin-dropdown-field"><span>{rtl?'وحدة المدة':'Duration unit'}</span><InlineDropdown name="durationUnit" ariaLabel={rtl?'وحدة المدة':'Duration unit'} defaultValue={plan.durationUnit} options={[{value:'day',label:rtl?'أيام':'Days'},{value:'month',label:rtl?'أشهر':'Months'}]}/></div>}<label className="toggle"><input name="active" type="checkbox" defaultChecked={plan.active}/>{t.planEnabled}</label>{plan.durationUnit==='month'&&plan.durationValue===1&&<label className="toggle"><input name="allowRecurring" type="checkbox" defaultChecked={plan.allowRecurring}/>{t.recurring}</label>}<button className="secondary-button" type="submit" disabled={working}>{t.save}</button></form>)}</div>}
             {ownerTab==='payments'&&<div className="admin-table">{(adminRecords?.payments||[]).map(payment=><div className="admin-record glass" key={payment.id}><div><b>#{payment.id} · {payment.amountStars} XTR</b><small>User {payment.tgId} · {payment.planSlug} · {payment.status}</small></div>{payment.status==='paid'&&payment.telegramChargeId&&<button className="danger-small" disabled={working} onClick={()=>void refundPayment(payment.id)}>{t.refund}</button>}</div>)}</div>}
             {ownerTab==='codes'&&<div className="code-admin glass"><h3>{t.issueCode}</h3><label>{t.targetId}<input value={targetId} onChange={e=>setTargetId(e.target.value)} inputMode="numeric" placeholder="Telegram user ID"/></label><div className="admin-dropdown-field"><span>{t.issuePlan}</span><InlineDropdown ariaLabel={t.issuePlan} value={issuePlanSlug} options={(adminRecords?.plans||plans).map(plan=>({value:plan.slug,label:`${planName(plan,lang)} (${plan.durationValue||'—'} ${plan.durationUnit})`}))} onChange={setIssuePlanSlug}/></div><div className="admin-dropdown-field"><span>{t.codePurpose}</span><InlineDropdown ariaLabel={t.codePurpose} value={purpose} options={[{value:'complimentary',label:rtl?'مجاني':'Complimentary'},{value:'beta_access',label:rtl?'وصول تجريبي':'Beta access'},{value:'goodwill',label:rtl?'مجاملة':'Goodwill'},{value:'service_recovery',label:rtl?'معالجة مشكلة خدمة':'Service recovery'},{value:'internal_test',label:rtl?'اختبار داخلي':'Internal test'}]} onChange={setPurpose}/></div><label>{t.validity}<input type="number" min="1" max="8760" value={validHours} onChange={e=>setValidHours(e.target.value)}/></label><button className="primary-button" disabled={!targetId||working} onClick={issueCode}>{t.issue}</button>{issuedCode&&<div className="issued-code"><b>{issuedCode}</b><button onClick={()=>navigator.clipboard?.writeText(issuedCode)}><Copy size={15}/>{t.copyCode}</button><small>{t.codeGenerated}</small></div>}<p className="micro-note">{t.supportCode}</p><div className="admin-table">{(adminRecords?.activationCodes||[]).map(code=><div className="admin-record glass" key={code.id}><div><b>#{code.id} · {code.planSlug} · {code.status}</b><small>Telegram {code.boundTelegramId} · {code.purpose} · expires {formatDate(code.expiresAt,lang,profile?.timezone)}</small></div>{code.status==='issued'&&<button className="danger-small" disabled={working} onClick={()=>void revokeCode(code.id)}>Revoke</button>}</div>)}</div></div>}
             {ownerTab==='emoji'&&<div className="emoji-admin"><p>{t.emojiInbox}</p><p className="micro-note">{t.emojiLimit}</p>{emojiAssets.map(item=><div className="admin-record glass" key={item.id}><div><b>{item.fallbackEmoji} · {item.label}</b><small>{item.customEmojiId}</small></div><button className="secondary-button" onClick={()=>void toggleEmoji(item)}>{item.active?'Disable':'Enable'}</button></div>)}</div>}
+            {ownerTab==='ai'&&<div className="ai-admin">
+              <div className="admin-record glass ai-gateway-status">
+                <div><b>{rtl?'بوابة الذكاء الاصطناعي':'AI Gateway'} · {aiGatewayStatus==='online'?(rtl?'متصل':'Online'):aiGatewayStatus==='offline'?(rtl?'غير متصل':'Unavailable'):(rtl?'لم يُفحص':'Not checked')}</b><small>{rtl?'المحادثة التعليمية العامة مفعّلة مع حماية الخصوصية وحدود الاستخدام.':'General educational chat is enabled with privacy warnings and usage limits.'}</small></div>
+                <button className="secondary-button" disabled={aiBusy} onClick={()=>void refreshAiModels()}>{rtl?'فحص':'Check'}</button>
+              </div>
+              <div className="admin-record glass ai-policy-row">
+                <div><b>{rtl?'السماح اليدوي بالنماذج المدفوعة':'Manually allow paid models'}</b><small>{rtl?'مغلق افتراضياً. عند الإغلاق تُعطّل النماذج المدفوعة. النماذج المدفوعة لا تُستخدم كبديل تلقائي.':'Off by default. Turning this off deactivates paid models. Paid models are never automatic fallbacks.'}</small></div>
+                <label className="ai-policy-switch"><input type="checkbox" checked={allowPaidModels} disabled={aiBusy} onChange={e=>void updatePaidModelsPolicy(e.target.checked)}/><span>{allowPaidModels?(rtl?'مسموح':'Allowed'):(rtl?'محظور':'Blocked')}</span></label>
+              </div>
+              {aiGatewayError&&<div className="ai-message error" role="alert">{aiGatewayError}</div>}
+              {aiGatewayNotice&&<div className="ai-message success" role="status">{aiGatewayNotice}</div>}
+              <form className="admin-plan glass ai-model-form" onSubmit={e=>{e.preventDefault();void saveAiModel(e.currentTarget);}}>
+                <b>{rtl?'إضافة نموذج جديد':'Add an AI model'}</b>
+                <label>{rtl?'المزوّد':'Provider'}
+                  <select name="provider" value={aiProvider} onChange={e=>{const next=AI_PROVIDER_OPTIONS.find(item=>item.id===e.target.value);if(next){setAiProvider(next.id);setAiModelLabel(next.label);setAiModelId(next.example);}}}>
+                    {AI_PROVIDER_OPTIONS.map(item=><option key={item.id} value={item.id}>{item.label}</option>)}
+                  </select>
+                </label>
+                <label>{rtl?'اسم العرض':'Display name'}<input name="label" value={aiModelLabel} onChange={e=>setAiModelLabel(e.target.value)} maxLength={60} required/></label>
+                <label>{rtl?'معرّف النموذج لدى المزوّد':'Provider model ID'}<input name="modelId" value={aiModelId} onChange={e=>setAiModelId(e.target.value)} maxLength={120} required autoCapitalize="off" autoCorrect="off"/></label>
+                <label>{rtl?'مفتاح API':'Provider API key'}<input name="apiKey" type="password" autoComplete="new-password" required minLength={8} maxLength={1024} placeholder={rtl?'يُحفظ مشفّراً ولا يظهر مرة أخرى':'Encrypted on save; never shown again'}/></label>
+                <p className="micro-note">{rtl?'المفاتيح تُرسل عبر HTTPS وتُشفّر داخل Worker قبل تخزينها. لا تضعي المفتاح في ملفات التطبيق.':'Keys are sent over HTTPS and encrypted inside the Worker before storage. Never put a provider key in app files.'}</p>
+                <button className="primary-button" type="submit" disabled={aiBusy||aiGatewayStatus!=='online'}>{aiBusy?(rtl?'جارٍ التنفيذ…':'Working…'):(rtl?'حفظ النموذج':'Save model')}</button>
+              </form>
+              <div className="ai-model-list">
+                <h3>{rtl?'النماذج المسجلة':'Registered models'} · {aiModels.length}/20</h3>
+                {aiModels.length===0?<div className="empty-state"><Bot size={24}/><b>{rtl?'لا توجد نماذج محفوظة':'No models configured'}</b><small>{rtl?'أضيفي نموذجاً ثم اختبري الاتصال قبل التفعيل.':'Add a model, then test it before activation.'}</small></div>:aiModels.map(model=><div className="admin-record glass ai-model-card" key={model.id}>
+                  <div className="ai-model-copy"><b>{model.label} · {model.modelId}</b><small>{model.costTier==='free'?'FREE':'PAID · MANUAL'} · {model.providerLabel} · {model.keyConfigured?(rtl?'المفتاح محفوظ مشفّراً':'API key encrypted'):(rtl?'المفتاح غير متوفر':'Key unavailable')}</small><small>{model.isDefault?(rtl?'النموذج الافتراضي':'Default model'):model.active?(rtl?'مفعّل':'Active'):(rtl?'غير مفعّل':'Inactive')} · {model.lastTest?(model.lastTest.ok?(rtl?'آخر اختبار ناجح':'Last test passed'):(rtl?'آخر اختبار فاشل':'Last test failed')):(rtl?'لم يُختبر بعد':'Not tested yet')}</small>{model.lastTest?.latencyMs!==null&&model.lastTest?.latencyMs!==undefined&&<small>{model.lastTest.latencyMs} ms · {model.lastTest.checkedAt?new Date(model.lastTest.checkedAt).toLocaleString():''}</small>}{model.lastTest?.errorCode&&<small>{model.lastTest.errorCode}</small>}</div>
+                  <div className="ai-model-actions">
+                    <button className="secondary-button" disabled={aiBusy||(model.costTier==='paid'&&!allowPaidModels)} onClick={()=>void testAiModel(model.id)}>{rtl?'اختبار':'Test'}</button>
+                    <button className="secondary-button" disabled={aiBusy||(model.costTier==='paid'&&!allowPaidModels)||(!model.active&&!model.lastTest?.ok)} onClick={()=>model.isDefault?void clearAiModelDefault(model.id):void setAiModelDefault(model.id)}>{model.isDefault?(rtl?'إزالة الافتراضي':'Unset default'):(rtl?'تعيين افتراضي':'Set default')}</button>
+                    <button className="secondary-button" disabled={aiBusy||(model.costTier==='paid'&&!allowPaidModels)||(!model.active&&!model.lastTest?.ok)} onClick={()=>void toggleAiModel(model)}>{model.active?(rtl?'تعطيل':'Disable'):(rtl?'تفعيل':'Enable')}</button>
+                    <button className="danger-small" disabled={aiBusy} onClick={()=>void deleteAiModel(model)}>{rtl?'حذف':'Delete'}</button>
+                  </div>
+                </div>)}
+              </div>
+              <p className="micro-note">{rtl?'لا يمكن تعيين نموذج افتراضي إلا بعد نجاح اختبار الاتصال خلال آخر 24 ساعة. تغيير إعدادات KV قد يحتاج وقتاً قصيراً للانتشار بين مواقع Cloudflare.':'A model can become default only after a successful connection test within 24 hours. KV configuration changes may take a short time to propagate across Cloudflare locations.'}</p>
+            </div>}
           </section>}
         </main>
         </>
