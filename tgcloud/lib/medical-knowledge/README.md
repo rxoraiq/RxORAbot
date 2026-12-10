@@ -13,6 +13,7 @@ This is the single source-of-truth module for future server-side medication know
 - `adapters/dailymed-spl.js`: DailyMed v2 SPL metadata-only normalizer; US-only and reuse-review gated.
 - `adapters/pubchem-compound.js`: PubChem chemical-property candidate normalizer; contributor-level provenance review required and catalogue import disabled.
 - `iq-product-verification-staging.js`: offline, review-only staging packet builder for manually observed GUDEA candidates.
+- `iq-product-verification-review.js`: offline human-review decisions for Phase 3.8.0 GUDEA observations; never grants registration, catalogue, publication or clinical approval.
 - `medications.catalog.json`: intentionally empty initial catalogue; no medicine facts have been imported.
 - `medication-record.schema.json`: proposed medication/product/fact schema.
 - `price-observation.schema.json`: Iraqi price observation schema with explicit price type.
@@ -65,3 +66,7 @@ The CPC parser handles both CUI-to-CUI and AUI-to-AUI RXNREL rows. For AUI endpo
 ## Phase 3.8.0 verification staging
 
 The local staging builder revalidates Phase 3.7.0 GUDEA observations and produces an offline human-review packet. It collapses identical candidate IDs and quarantines conflicting payloads, but does not perform fuzzy matching or canonical product merging. Run `node scripts/build-iq-product-verification-staging.js <input.json> <output.json>` with the output outside the Git repository. The generated packet is not the medication catalogue and cannot be imported or published. See `docs/PHASE3.8.0-IQ-VERIFICATION-STAGING.md`.
+
+## Phase 3.9.0 observation review audit
+
+The local review builder attaches human decisions to the validated Phase 3.8.0 staging packet. Decisions concern only transcription / evidence quality, not registration, authenticity, safety or clinical suitability. The generated audit packet remains offline and cannot be imported, published or used for clinical activation. Run `node scripts/build-iq-product-verification-review.js <staging-packet.json> <decisions.json> <output.json>` with all files outside the repository. See `docs/PHASE3.9.0-IQ-VERIFICATION-REVIEW.md`.
