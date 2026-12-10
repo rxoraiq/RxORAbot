@@ -13,12 +13,15 @@ jobs:
         with:
           node-version: 22
           cache: npm
+          cache-dependency-path: |
+            package-lock.json
+            cloudflare/ai-gateway/package-lock.json
       - run: npm install
       - run: npm test
       - run: npm run build
       - name: Install pinned AI Gateway Wrangler
         working-directory: cloudflare/ai-gateway
-        run: npm install --no-audit --no-fund
+        run: npm ci --no-audit --no-fund
       - name: Run AI Gateway tests
         working-directory: cloudflare/ai-gateway
         run: npm test
