@@ -32,5 +32,8 @@
       "OWNER_TELEGRAM_IDS",
       "VAULT_ENCRYPTION_KEY"
     ]
-  }
+  },
+  "compatibility_flags": [
+    "fetch_redirect_error"
+  ]
 }
