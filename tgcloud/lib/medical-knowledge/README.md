@@ -4,6 +4,7 @@ This is the single source-of-truth module for future server-side medication know
 
 ## Files
 
+- `source-coverage.js`: page-level topic and medication-field coverage indexing for the five uploaded PDFs registered in central release phase-3.10.1; stores page hashes and topic signals, never raw page text.
 - `source-registry.js`: source provenance, jurisdictions, access / reuse status and limitations.
 - `contracts.js`: normalized query, medication-record validation, source/evidence gates, price validation and shared AI/OCR/calculation envelope.
 - `index.js`: stable module exports.
@@ -70,3 +71,13 @@ The local staging builder revalidates Phase 3.7.0 GUDEA observations and produce
 ## Phase 3.9.0 observation review audit
 
 The local review builder attaches human decisions to the validated Phase 3.8.0 staging packet. Decisions concern only transcription / evidence quality, not registration, authenticity, safety or clinical suitability. The generated audit packet remains offline and cannot be imported, published or used for clinical activation. Run `node scripts/build-iq-product-verification-review.js <staging-packet.json> <decisions.json> <output.json>` with all files outside the repository. See `docs/PHASE3.9.0-IQ-VERIFICATION-REVIEW.md`.
+
+
+## Phase 3.10 uploaded source coverage
+
+The local source coverage builder scans every page of the five uploaded PDFs and creates a page-numbered manifest with source/page SHA-256 digests, word counts, topic tags and medication-field signals. It does not retain or copy page text, proprietary tables, doses, injectable instructions or infographics. All results remain review-only and blocked from catalogue import. Run `node scripts/build-uploaded-source-coverage.js <bpac.pdf> <injectable.pdf> <who-annex.pdf> <bnf85.pdf> <bnfc.pdf> <output.json>`. See `docs/PHASE3.10-UPLOADED-SOURCE-COVERAGE.md`.
+
+
+## Phase 3.10.1 — central five-source alignment
+
+Coverage now uses the canonical source IDs and SHA-256 fingerprints from the central rxoraiq/RxORA-Medical-Sources phase-3.10.1 release. Legacy WHO and BNF identifiers remain accepted. BNF 85 provenance remains quarantined, and the BNFC 2022–2023 source is indexed as paediatric reference metadata only. Expected coverage is 4,352 pages across five PDFs; this remains a review inventory, not a clinical catalogue.

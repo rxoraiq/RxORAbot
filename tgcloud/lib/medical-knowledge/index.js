@@ -1,6 +1,15 @@
 export {
+  SOURCE_COVERAGE_VERSION,
+  SOURCE_COVERAGE_ID_ALIASES,
+  UPLOADED_SOURCE_PROFILES,
+  classifyUploadedSourcePage,
+  createUploadedSourceCoverageManifest
+} from './source-coverage.js';
+
+export {
   SOURCE_REGISTRY_VERSION,
   REGISTRY_REVIEWED_AT,
+  SOURCE_ID_ALIASES,
   SOURCE_USE,
   SOURCES,
   getSourceById,
