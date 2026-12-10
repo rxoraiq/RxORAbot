@@ -1,4 +1,5 @@
 import test from 'node:test';
+import { readFileSync } from 'node:fs';
 import assert from 'node:assert/strict';
 import { generateKeyPairSync, randomBytes, sign, webcrypto } from 'node:crypto';
 import {
@@ -100,6 +101,24 @@ async function saveAndTestModel(env, model, key = 'provider-test-key-123456') {
   assert.equal(tested.ok, true);
   return id;
 }
+
+
+test('Cloudflare Worker enables redirect:error before its default compatibility date', () => {
+  const config = JSON.parse(readFileSync(
+    new URL('../cloudflare/ai-gateway/wrangler.jsonc', import.meta.url),
+    'utf8'
+  ));
+
+  assert.equal(config.compatibility_date, '2026-12-10');
+
+  if (config.compatibility_date < '2026-12-22') {
+    assert.ok(
+      Array.isArray(config.compatibility_flags) &&
+      config.compatibility_flags.includes('fetch_redirect_error'),
+      'fetch_redirect_error must be enabled before the 2026-12-22 default date'
+    );
+  }
+});
 
 test('Telegram third-party Ed25519 validation verifies raw initData and numeric user identity', async () => {
   const nowSeconds = Math.floor(Date.now() / 1000);
