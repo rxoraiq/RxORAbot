@@ -121,7 +121,7 @@ Conceptual fields:
 - `id` (opaque quota-bucket ID)
 - `provider`
 - `scopeType` (`key`, `model`, `account`, `organization`, `project`, or provider-specific scope)
-- `scopePrincipalRef` (when applicable)
+- `scopeRef` (typed reference to a connection, verified principal, provider model definition, connection-model access pair, or provider scope)
 - `limitType`
 - `unit` (`requests`, `tokens`, `neurons`, `credits`, or provider-defined unit)
 - `window`
@@ -130,13 +130,14 @@ Conceptual fields:
 - `resetAt`
 - `source`
 - `observedAt`
+- `expiresAt` or adapter-defined freshness policy
 - `confidence`
 
 Unknown values MUST remain unknown; they must not be filled from estimates or assumed reset times.
 
 ### 4.2 Bind multiple connections to the same quota bucket
 
-Use an explicit connection-to-quota binding relation. Multiple ProviderConnections MUST be able to reference the same quota bucket when the provider confirms that the quota is shared. This is essential when several API keys belong to one account/project and consume the same account-level limit.
+Use an explicit typed subject-to-quota-bucket binding relation. Its subject may be a ProviderConnection, ProviderPrincipal, ProviderModelDefinition, or ConnectionModelAccess. Multiple ProviderConnections MUST be able to reference the same quota bucket when the provider confirms that the quota is shared. Model-specific buckets MUST bind to the exact model definition or connection/model-access pair they describe. This is essential when several API keys belong to one account/project and consume the same account-level limit.
 
 The router MUST check every applicable quota bucket for a candidate connection/model, including key-level and shared account/project/model buckets. Do not create independent quota buckets merely because API keys differ when the upstream limit is shared. Conversely, do not assume shared quota where the provider's scope is unknown. Unresolved scope MUST be represented explicitly and handled conservatively.
 
@@ -180,7 +181,7 @@ A billing/entitlement decision MUST retain:
 - whether model usage is included in that plan;
 - whether usage can incur overage charges;
 - overage behavior (`hard_block`, `paid_overage`, or `unknown`);
-- quota scope and applicable limit/remaining/reset evidence when quota-limited;
+- references to applicable ProviderQuota bucket(s) when quota-limited; quota limits, remaining values, and reset times remain canonical only in those ProviderQuota records;
 - `checkedAt`, `expiresAt`, and `confidence` (`high`, `medium`, or `low`).
 
 Do not expose provider account identifiers or evidence payloads containing sensitive account data to ordinary users.
@@ -224,8 +225,8 @@ The following versioned key families are recommended inside the existing AIRegis
 - `connectionModelAccess:v1:<connection-id>:<model-definition-id>`
 - `connectionModelAccessIndex:v1:<connection-id>`
 - `providerQuota:v1:<quota-bucket-id>` — canonical latest upstream observation
-- `connectionQuotaBinding:v1:<connection-id>:<quota-bucket-id>`
-- `quotaReservation:v1:<quota-bucket-id>:<reservation-id>`
+- `quotaBucketBinding:v1:<subject-type>:<subject-id>:<quota-bucket-id>` — supports connection-, principal-, and connection/model-specific scopes;
+- `quotaReservation:v1:<quota-bucket-id>:<reservation-id>` — includes an idempotency key and explicit reservation lifecycle state;
 - `routerPolicy:v1:active`
 - `routerActivity:v1:<bucket>:<request-id>`
 - `migration:v1:<migration-id>`
@@ -243,6 +244,7 @@ The future migration MUST:
 - group legacy models by exact provider plus verified credential fingerprint;
 - create separate ProviderConnections for different keys, even when they share one ProviderPrincipal;
 - avoid guessing account/project identity from provider name alone;
+- treat legacy Registry v2 `billingTier: 'free'` and model-name `:free` inference as unverified, mapping them to `unknown` for FREE_ONLY until current connection/model-specific evidence is re-established;
 - create one ProviderModelDefinition per provider/model identity;
 - create ConnectionModelAccess records for each verified connection/model pair;
 - retain unknown availability, billing, and quota evidence as unknown;
@@ -283,6 +285,124 @@ This document does not implement a production Durable Object migration, Worker d
 
 ## 11. Decision gate
 
-After review, update the ADR to reference this contract and mark the resulting decisions as accepted. Only then should implementation tickets and the Phase 3.13.8-B code PR be created.
+After technical review, update the ADR to reference this contract. Both documents remain Proposed until the project owner explicitly accepts these decisions; record that acceptance in both documents. Only after that explicit acceptance should implementation tickets and the Phase 3.13.8-B code PR be created.
 
 No production data mutation or deployment is authorized by this document.
+
+
+## 12. Technical review clarifications
+
+This section closes implementation-level ambiguities found during technical review. It is part of the design contract and takes precedence over less-specific field or key wording in earlier sections.
+
+### 12.1 Credential and principal fingerprint key management
+
+Credential fingerprints and provider-principal scope fingerprints MUST use keyed HMAC with explicit domain separation and a recorded key version.
+
+The HMAC key MUST be a separate Worker secret from `VAULT_ENCRYPTION_KEY`. Do not derive fingerprints from plaintext, an ordinary hash, or the AES encryption key.
+
+Store the fingerprint algorithm and key version alongside the opaque fingerprint value. Never return the value to the browser or write it to logs.
+
+Rotation MUST be versioned and planned so existing credentials can still be deduplicated and re-indexed before an old fingerprint key is retired. A fingerprint-key rotation must not silently create duplicate connections or merge unrelated connections.
+
+### 12.2 Canonical model identity and capability evidence
+
+Enforce one canonical `ProviderModelDefinition` for each exact provider + providerModelId pair. The identity must not depend on display name, model alias, or API key. Model catalog indexes are rebuildable from canonical definitions.
+
+Keep provider-declared capabilities distinct from empirically verified capabilities and measured quality.
+
+A successful text-chat probe proves only that tested text-chat operation at that time. It does not prove vision, PDF/document input, audio, function calling, structured output, or Arabic quality.
+
+Each capability used as a routing requirement MUST have evidence with source, checkedAt, confidence, and expiry or refresh policy. Unknown capability evidence remains unknown and cannot satisfy a required-capability filter.
+
+### 12.3 Typed quota scopes, complete bindings, and freshness
+
+A quota bucket MUST identify the exact upstream limit bucket, including provider, scope type, typed scope reference, limit type, unit, window, and a stable opaque bucket identity.
+
+A typed scope reference must distinguish at least:
+- a key/credential connection;
+- a verified account, organization, project, or workspace principal;
+- a provider-wide model definition; and
+- a specific connection/model-access pair where quota is connection-and-model-specific.
+
+The binding relation MUST support all these subject types. A connection-only binding is insufficient for a model-scoped quota because it cannot identify which candidate model the quota applies to.
+
+The router must resolve all buckets applicable to the candidate connection/model before admission.
+
+Each observation MUST include `observedAt` and an adapter-defined `expiresAt` or freshness policy. A stale observation is not proof of remaining quota. Missing remaining/reset data stays unknown; it must never be treated as unlimited.
+
+For FREE_ONLY, stale or unknown quota evidence fails closed unless the provider's documented hard-block behavior independently proves that exceeding the free limit cannot create a charge.
+
+Quota observations must identify the exact scope they describe. A model-scoped quota must not be applied to every model on a connection, and a connection-level quota must not be mistaken for an account-wide quota. A missing or stale observation remains unknown, not unlimited.
+
+### 12.4 Reservation lifecycle and idempotency
+
+A local reservation MUST record:
+- request/idempotency identity;
+- quota bucket;
+- reserved unit amount;
+- creation time and expiry;
+- lifecycle state: `pending`, `dispatching`, `committed`, `released`, `expired`, or `uncertain`.
+
+One candidate request may require reservations against several shared buckets. All applicable local reservations MUST be checked and committed atomically in one Durable Object transaction. No network call may run inside `transactionSync()`.
+
+Retries of the same logical attempt must not double-reserve. The idempotency record must be retained for at least the maximum supported retry/replay period and the applicable quota window, whichever is longer.
+
+Reservation state semantics:
+- `pending`: created atomically before an upstream dispatch; no upstream request has started;
+- `dispatching`: a durable dispatch intent was recorded atomically immediately before starting the upstream request; after a crash this state must be treated as potentially dispatched;
+- `committed`: provider evidence or adapter semantics establish that usage was counted;
+- `released`: evidence establishes that the request was not dispatched or did not consume quota;
+- `uncertain`: the request may have reached the provider, but consumption cannot yet be established;
+- `expired`: the reservation can safely stop affecting the relevant quota window under documented adapter semantics.
+
+All reservations for a candidate request MUST transition from `pending` to `dispatching` atomically before the upstream request begins. The durable `dispatching` marker is the boundary after which the request may have reached the provider. If the Worker crashes while a reservation is `dispatching`, recovery MUST treat it as `uncertain`; it MUST NOT automatically release or resend that logical attempt unless the provider adapter proves that retry is idempotent. A timeout, connection reset, or lost response after dispatch MUST NOT automatically release the reservation. Keep it `uncertain` and account for it conservatively until provider usage evidence reconciles it or the applicable quota window safely expires. Expiry MUST NOT be used to erase an unresolved dispatched attempt prematurely.
+
+A local reservation is not an upstream reservation and must not overwrite the provider's observed remaining value.
+
+Where a safe request/token reservation cannot be calculated, keep capacity unknown and do not claim that quota is sufficient. Unknown or stale quota evidence blocks FREE_ONLY admission. It does not, by itself, prove that a paid candidate has no capacity; a paid attempt may proceed only when the owner has explicitly enabled paid usage, the applicable billing policy permits it, and RxORA's independent local limits and provider error handling remain enforced. This exception must never turn unknown free entitlement or quota into FREE_ONLY eligibility.
+
+### 12.5 Cooldown and failover scope
+
+A provider error must be classified as key-, model-, principal/account-, project-, or provider-scoped only when the response semantics or provider evidence support that scope.
+
+Persist cooldown against the narrowest justified scope.
+
+A key-scoped 429 must not automatically block a different verified connection/account. An account/project-scoped 429 must block every connection bound to that shared quota bucket.
+
+An unresolved scope must be represented explicitly and handled conservatively without conflating unrelated provider accounts.
+
+The in-memory candidate exclusion, persisted cooldown, and quota-bucket exhaustion logic MUST use the same resolved scope.
+
+Provider name alone is not a sufficient identity for shared quota or cooldown.
+
+### 12.6 Legacy FREE_ONLY compatibility
+
+The current Registry v2 implementation accepts owner-entered `billingTier: 'free'` and infers OpenRouter free status from `:free` model IDs. Those are legacy hints, not the account-aware evidence required by this contract.
+
+During migration and cutover:
+- preserve legacy values for audit and rollback, but classify them as `unknown` for FREE_ONLY until re-verified for the exact connection/model pair;
+- do not convert the legacy `billingTier: 'free'`, a `:free` suffix, or an owner tier edit into `free_verified`;
+- keep trial and promotional balances excluded;
+- do not silently use the legacy routing path to bypass the new FREE_ONLY fail-closed checks after cutover.
+
+This is a deliberate tightening of old behavior. Any temporary compatibility period must be explicit, bounded, and must not describe unverified legacy entries as verified-free.
+
+## 13. Additional acceptance tests
+
+In addition to §9, implementation tests MUST demonstrate:
+- fingerprint key versioning and rotation do not merge unrelated provider credentials or duplicate identical credentials;
+- a legacy v2 owner-entered free tier and an OpenRouter `:free` suffix remain `unknown` until connection/model entitlement is verified;
+- a stale ProviderQuota observation cannot satisfy FREE_ONLY;
+- model-scoped quota buckets are bound to the correct ProviderModelDefinition/ConnectionModelAccess, not every model on the connection;
+- two different known ProviderPrincipals for the same provider do not share cooldown or quota;
+- a key-scoped 429 permits eligible failover to a different verified connection, while a shared account/project-scoped 429 blocks all bound connections;
+- duplicate/retried requests cannot create duplicate quota reservations;
+- a crash after the durable `dispatching` marker cannot cause automatic release or unsafe replay of the same logical attempt;
+- reservation release, commit, expiry, and concurrent multi-bucket reservation are atomic;
+- a successful text probe does not mark untested modalities/capabilities as verified.
+
+## 14. Review and decision status
+
+Technical review of this document and its relationship to the current ADR and Worker implementation is complete. The ADR is aligned with this contract in this PR, but the architecture remains **proposed pending owner acceptance**.
+
+No Worker implementation, Durable Object write, production migration, deployment, or traffic change is authorized by this review.
