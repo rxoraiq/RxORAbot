@@ -12,6 +12,7 @@ This is the single source-of-truth module for future server-side medication know
 - `adapters/openfda-spl.js`: narrow openFDA SPL identity metadata normalizer.
 - `adapters/dailymed-spl.js`: DailyMed v2 SPL metadata-only normalizer; US-only and reuse-review gated.
 - `adapters/pubchem-compound.js`: PubChem chemical-property candidate normalizer; contributor-level provenance review required and catalogue import disabled.
+- `iq-product-verification-staging.js`: offline, review-only staging packet builder for manually observed GUDEA candidates.
 - `medications.catalog.json`: intentionally empty initial catalogue; no medicine facts have been imported.
 - `medication-record.schema.json`: proposed medication/product/fact schema.
 - `price-observation.schema.json`: Iraqi price observation schema with explicit price type.
@@ -60,3 +61,7 @@ Do not import this module into the Mini App bundle with licensed source data or 
 ## RxNorm CPC parser quality gate
 
 The CPC parser handles both CUI-to-CUI and AUI-to-AUI RXNREL rows. For AUI endpoints, it resolves RXAUI values through the RXNCONSO RXAUI-to-RXCUI index and preserves the original identifiers, endpoint types, relationship code, RELA, source vocabulary and NLM direction (`RXCUI2_TO_RXCUI1`). Unresolved or ambiguous AUIs are counted separately from structurally malformed rows. It also retains `RXN_AVAILABLE_STRENGTH` and `RXTERM_FORM` as identity/UI metadata only; these are not clinical dose facts. The import preview blocks a non-empty relationship source if zero edges were retained; inspect builder diagnostics before attempting to stage the batch.
+
+## Phase 3.8.0 verification staging
+
+The local staging builder revalidates Phase 3.7.0 GUDEA observations and produces an offline human-review packet. It collapses identical candidate IDs and quarantines conflicting payloads, but does not perform fuzzy matching or canonical product merging. Run `node scripts/build-iq-product-verification-staging.js <input.json> <output.json>` with the output outside the Git repository. The generated packet is not the medication catalogue and cannot be imported or published. See `docs/PHASE3.8.0-IQ-VERIFICATION-STAGING.md`.
