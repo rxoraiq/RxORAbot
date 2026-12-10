@@ -126,7 +126,11 @@ export function validateModelInput(input, { requireApiKey = true } = {}) {
   const apiKey = typeof input.apiKey === 'string' ? input.apiKey.trim() : '';
   if (requireApiKey) assert(apiKey.length >= 8 && apiKey.length <= 1024 && !/[\r\n]/.test(apiKey), 'api_key_invalid');
   else if (apiKey) assert(apiKey.length >= 8 && apiKey.length <= 1024 && !/[\r\n]/.test(apiKey), 'api_key_invalid');
-  return { provider, label, modelId, apiKey };
+  const billingTier = String(input.billingTier || (isFreeModel(provider, modelId) ? 'free' : 'paid'));
+  assert(billingTier === 'free' || billingTier === 'paid', 'billing_tier_invalid');
+  const accessTier = String(input.accessTier || 'premium');
+  assert(accessTier === 'free' || accessTier === 'premium', 'access_tier_invalid');
+  return { provider, label, modelId, billingTier, accessTier, apiKey };
 }
 
 /** Strict, deterministic free classification: only OpenRouter's free router and :free variants. */
@@ -136,6 +140,8 @@ export function isFreeModel(provider, modelId) {
 }
 
 export function getModelCostTier(model) {
+  if (model?.billingTier === 'free') return 'free';
+  if (model?.billingTier === 'paid') return 'paid';
   return isFreeModel(model?.provider, model?.modelId) ? 'free' : 'paid';
 }
 
@@ -184,10 +190,13 @@ export function toPublicModel(model, defaultModelId = null, registry = {}) {
     label: model.label,
     modelId: model.modelId,
     costTier,
+    billingTier: costTier,
+    accessTier: model.accessTier === 'premium' ? 'premium' : 'free',
     allowedByPolicy: costTier === 'free' || registry.allowPaidModels === true,
     active: model.active === true,
     isDefault: model.id === defaultModelId,
     keyConfigured: model.encryptedKey?.algorithm === 'AES-256-GCM',
+    cooldownUntil: model.cooldownUntil || null,
     lastTest: model.lastTest ? {
       ok: model.lastTest.ok === true,
       latencyMs: Number.isFinite(model.lastTest.latencyMs) ? model.lastTest.latencyMs : null,

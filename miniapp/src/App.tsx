@@ -36,12 +36,13 @@ type AdminOverview = Record<string, number>;
 type AIProviderId = 'openai' | 'groq' | 'deepseek' | 'openrouter' | 'together' | 'mistral';
 type AIModelSummary = {
   id: string; provider: AIProviderId; providerLabel: string; label: string; modelId: string; costTier: 'free' | 'paid'; allowedByPolicy: boolean;
-  active: boolean; isDefault: boolean; keyConfigured: boolean;
+  active: boolean; isDefault: boolean; keyConfigured: boolean; cooldownUntil?: string | null; providerCooldownUntil?: string | null;
+  billingTier: 'free' | 'paid'; accessTier: 'free' | 'premium';
   lastTest: { ok: boolean; latencyMs: number | null; checkedAt: string | null; errorCode: string | null } | null;
 };
 const AI_PROVIDER_OPTIONS: Array<{id:AIProviderId;label:string;example:string}> = [
   {id:'openai',label:'OpenAI',example:'gpt-4.1-mini'},
-  {id:'groq',label:'Groq',example:'llama-3.3-70b-versatile'},
+  {id:'groq',label:'Groq',example:'openai/gpt-oss-20b'},
   {id:'deepseek',label:'DeepSeek',example:'deepseek-chat'},
   {id:'openrouter',label:'OpenRouter',example:'openrouter/free'},
   {id:'together',label:'Together AI',example:'meta-llama/Llama-3.3-70B-Instruct-Turbo'},
@@ -264,6 +265,10 @@ export default function App() {
   const [aiGatewayNotice,setAiGatewayNotice] = useState('');
   const [aiBusy,setAiBusy] = useState(false);
   const [allowPaidModels,setAllowPaidModels] = useState(false);
+  const [allowPaidFallbacks,setAllowPaidFallbacks] = useState(false);
+  const [allowPremiumModels,setAllowPremiumModels] = useState(false);
+  const [aiBillingTier,setAiBillingTier] = useState<'free'|'paid'>('paid');
+  const [aiAccessTier,setAiAccessTier] = useState<'free'|'premium'>('premium');
   const [chatMessages,setChatMessages] = useState<AIChatMessage[]>([]);
   const [chatInput,setChatInput] = useState('');
   const [chatBusy,setChatBusy] = useState(false);
@@ -592,10 +597,24 @@ export default function App() {
     }catch(e:any){setError(e.message||t.error);}finally{setWorking(false);}
   }
   async function reloadAiModelList(){
-    const result=await callAiGateway<{models:AIModelSummary[];allowPaidModels:boolean}>('/owner/models/list');
+    const result=await callAiGateway<{models:AIModelSummary[];allowPaidModels:boolean;allowPaidFallbacks?:boolean;allowPremiumModels?:boolean}>('/owner/models/list');
     setAiModels(Array.isArray(result.models)?result.models:[]);
     setAllowPaidModels(result.allowPaidModels===true);
+    setAllowPaidFallbacks(result.allowPaidFallbacks===true);
+    setAllowPremiumModels(result.allowPremiumModels===true);
   }
+  async function updateAiModelTiers(id:string, change:{billingTier?:'free'|'paid';accessTier?:'free'|'premium'}){
+    if(!isOwner||demoMode)return;
+    if(change.billingTier==='free'&&!window.confirm(rtl?'تأكدي أن حصة مفتاح المزوّد مجانية فعلاً لهذا النموذج. هل تحفظين التصنيف؟':'Confirm that this provider key/project has a genuinely free quota for this model. Save this classification?'))return;
+    setAiBusy(true);setAiGatewayError('');setAiGatewayNotice('');
+    try{
+      await callAiGateway('/owner/models/tiers',{id,...change});
+      await reloadAiModelList();
+      setAiGatewayNotice(rtl?'تم تحديث تصنيف النموذج.':'Model access and billing classification updated.');
+    }catch(e:any){setAiGatewayError(e.message||'Could not update model tiers.');}
+    finally{setAiBusy(false);}
+  }
+
   async function updatePaidModelsPolicy(enabled:boolean){
     if(!isOwner||demoMode)return;
     if(enabled&&!window.confirm(rtl?'تفعيل النماذج المدفوعة قد يسبب تكاليف من المزوّد. هل توافقين؟':'Enabling paid models can incur provider charges. Continue only if you accept those charges.'))return;
@@ -607,6 +626,31 @@ export default function App() {
     }catch(e:any){setAiGatewayError(e.message||'Could not update the cost policy.');}
     finally{setAiBusy(false);}
   }
+  async function updatePaidFallbackPolicy(enabled:boolean){
+    if(!isOwner||demoMode)return;
+    if(enabled&&!allowPaidModels){setAiGatewayError(rtl?'اسمحي أولاً بالنماذج المدفوعة أو غير المؤكدة التكلفة.':'Enable paid/unknown models first.');return;}
+    if(enabled&&!window.confirm(rtl?'قد يستخدم التحويل الاحتياطي نماذج قد تُحتسب عليها تكلفة من المزوّد. سيُستخدم فقط نموذج مختبَر ومفعّل، وبحد أقصى محاولتين احتياطيتين. متابعة؟':'Paid/unknown fallback models may incur provider charges. Only tested and active models are eligible; at most two fallback attempts are made. Continue?'))return;
+    setAiBusy(true);setAiGatewayError('');setAiGatewayNotice('');
+    try{
+      await callAiGateway('/owner/policy/paid-fallbacks',{enabled});
+      await reloadAiModelList();
+      setAiGatewayNotice(enabled?(rtl?'تم تفعيل التحويل إلى النماذج المدفوعة/غير المؤكدة عند تعذّر النموذج الأساسي.':'Paid/unknown cross-provider fallbacks are enabled.'):(rtl?'تم إيقاف التحويل الاحتياطي المدفوع.':'Paid/unknown fallback is disabled.'));
+    }catch(e:any){setAiGatewayError(e.message||'Could not update fallback policy.');}
+    finally{setAiBusy(false);}
+  }
+
+  async function updatePremiumAccessPolicy(enabled:boolean){
+    if(!isOwner||demoMode)return;
+    if(enabled&&!window.confirm(rtl?'هذا يفتح جميع النماذج المصنفة Premium لكل المستخدمين، وليس للمشتركين فقط. هل تريدين السماح العام؟':'This global owner override unlocks all Premium-tagged models for every user, not subscribers only. Continue?'))return;
+    setAiBusy(true);setAiGatewayError('');setAiGatewayNotice('');
+    try{
+      await callAiGateway('/owner/policy/premium-access',{enabled});
+      await reloadAiModelList();
+      setAiGatewayNotice(enabled?(rtl?'تم فتح نماذج Premium للجميع بواسطة المالك.':'Premium models globally unlocked by owner.'):(rtl?'تم قفل نماذج Premium مجدداً.':'Premium models locked again.'));
+    }catch(e:any){setAiGatewayError(e.message||'Could not update Premium access policy.');}
+    finally{setAiBusy(false);}
+  }
+
   async function sendChatMessage(){
     const text=chatInput.trim();
     if(!text||!chatConsent||chatBusy)return;
@@ -636,7 +680,9 @@ export default function App() {
         provider:String(data.get('provider')||aiProvider),
         label:String(data.get('label')||aiModelLabel),
         modelId:String(data.get('modelId')||aiModelId),
-        apiKey:String(data.get('apiKey')||'')
+        apiKey:String(data.get('apiKey')||''),
+        billingTier:String(data.get('billingTier')||aiBillingTier),
+        accessTier:String(data.get('accessTier')||aiAccessTier)
       });
       const keyInput=form.elements.namedItem('apiKey') as HTMLInputElement|null;
       if(keyInput)keyInput.value='';
@@ -1057,8 +1103,16 @@ export default function App() {
                 <button className="secondary-button" disabled={aiBusy} onClick={()=>void refreshAiModels()}>{rtl?'فحص':'Check'}</button>
               </div>
               <div className="admin-record glass ai-policy-row">
-                <div><b>{rtl?'السماح اليدوي بالنماذج المدفوعة':'Manually allow paid models'}</b><small>{rtl?'مغلق افتراضياً. عند الإغلاق تُعطّل النماذج المدفوعة. النماذج المدفوعة لا تُستخدم كبديل تلقائي.':'Off by default. Turning this off deactivates paid models. Paid models are never automatic fallbacks.'}</small></div>
+                <div><b>{rtl?'السماح اليدوي بالنماذج المدفوعة أو غير المؤكدة التكلفة':'Allow paid or cost-unknown models'}</b><small>{rtl?'مغلق افتراضياً. يلزم تفعيله لاختبار أو تفعيل النماذج التي لا يستطيع RxORA التحقق من كونها مجانية، مثل Groq. عند الإغلاق تُعطّل هذه النماذج.':'Off by default. Required to test or activate providers whose account billing tier RxORA cannot verify, including Groq. Turning this off deactivates those models.'}</small></div>
                 <label className="ai-policy-switch"><input type="checkbox" checked={allowPaidModels} disabled={aiBusy} onChange={e=>void updatePaidModelsPolicy(e.target.checked)}/><span>{allowPaidModels?(rtl?'مسموح':'Allowed'):(rtl?'محظور':'Blocked')}</span></label>
+              </div>
+              <div className="admin-record glass ai-policy-row">
+                <div><b>{rtl?'السماح بها كبدائل تلقائية':'Allow paid/unknown automatic fallbacks'}</b><small>{rtl?'اختياري ومغلق افتراضياً. عند تفعيله، إذا وصل النموذج الأساسي إلى حد الاستخدام أو توقف، يمكن تجربة نموذج آخر مختبَر ومفعّل، مع تفضيل مزوّد مختلف. قد تُحتسب تكلفة على بعض المزوّدين.':'Optional and off by default. If the primary model hits a quota or fails, another tested and active model may be tried in the same request, preferring a different provider. Some providers may charge for use.'}</small></div>
+                <label className="ai-policy-switch"><input type="checkbox" checked={allowPaidFallbacks} disabled={aiBusy||!allowPaidModels} onChange={e=>void updatePaidFallbackPolicy(e.target.checked)}/><span>{allowPaidFallbacks?(rtl?'مفعّل':'Enabled'):(rtl?'متوقف':'Off')}</span></label>
+              </div>
+              <div className="admin-record glass ai-policy-row">
+                <div><b>{rtl?'فتح نماذج Premium للجميع':'Owner override: unlock Premium models globally'}</b><small>{rtl?'مغلق افتراضياً. عند تفعيله تصبح كل النماذج المصنفة Premium متاحة للجميع. فتحها للمشتركين فقط يحتاج ربط اشتراك موثّق من الخادم، وسيُضاف منفصلاً.':'Off by default. When enabled, all Premium-tagged models become available to every user. Subscriber-only unlock requires a signed server-side subscription entitlement and is a separate follow-up.'}</small></div>
+                <label className="ai-policy-switch"><input type="checkbox" checked={allowPremiumModels} disabled={aiBusy} onChange={e=>void updatePremiumAccessPolicy(e.target.checked)}/><span>{allowPremiumModels?(rtl?'مفتوح للجميع':'Globally open'):(rtl?'مقفل':'Locked')}</span></label>
               </div>
               {aiGatewayError&&<div className="ai-message error" role="alert">{aiGatewayError}</div>}
               {aiGatewayNotice&&<div className="ai-message success" role="status">{aiGatewayNotice}</div>}
@@ -1069,6 +1123,19 @@ export default function App() {
                     {AI_PROVIDER_OPTIONS.map(item=><option key={item.id} value={item.id}>{item.label}</option>)}
                   </select>
                 </label>
+                <label>{rtl?'تصنيف تكلفة المزوّد':'Provider billing tier'}
+                  <select name="billingTier" value={aiBillingTier} onChange={e=>setAiBillingTier(e.target.value as 'free'|'paid')}>
+                    <option value="free">{rtl?'مجاني ضمن حصة الحساب':'Free quota verified for this account'}</option>
+                    <option value="paid">{rtl?'مدفوع أو غير مؤكد':'Paid or cost-unknown'}</option>
+                  </select>
+                </label>
+                <label>{rtl?'إتاحة النموذج للمستخدمين':'User access tier'}
+                  <select name="accessTier" value={aiAccessTier} onChange={e=>setAiAccessTier(e.target.value as 'free'|'premium')}>
+                    <option value="free">{rtl?'مجاني للجميع':'Free for all users'}</option>
+                    <option value="premium">{rtl?'Premium — مقفول':'Premium — locked'}</option>
+                  </select>
+                </label>
+                <p className="micro-note">{rtl?'تصنيف التكلفة يحدد من يدفع للمزوّد. وتصنيف الوصول يحدد من يستطيع استخدام النموذج داخل RxORA. لا تختاري مجاني إلا إذا تحققتِ من خطة مفتاح المزوّد وحدوده.':'Provider billing determines whether the upstream API may charge you. User access determines who can use the model in RxORA. Mark Free only after verifying the key/project quota and terms.'}</p>
                 <label>{rtl?'اسم العرض':'Display name'}<input name="label" value={aiModelLabel} onChange={e=>setAiModelLabel(e.target.value)} maxLength={60} required/></label>
                 <label>{rtl?'معرّف النموذج لدى المزوّد':'Provider model ID'}<input name="modelId" value={aiModelId} onChange={e=>setAiModelId(e.target.value)} maxLength={120} required autoCapitalize="off" autoCorrect="off"/></label>
                 <label>{rtl?'مفتاح API':'Provider API key'}<input name="apiKey" type="password" autoComplete="new-password" required minLength={8} maxLength={1024} placeholder={rtl?'يُحفظ مشفّراً ولا يظهر مرة أخرى':'Encrypted on save; never shown again'}/></label>
@@ -1078,7 +1145,11 @@ export default function App() {
               <div className="ai-model-list">
                 <h3>{rtl?'النماذج المسجلة':'Registered models'} · {aiModels.length}/20</h3>
                 {aiModels.length===0?<div className="empty-state"><Bot size={24}/><b>{rtl?'لا توجد نماذج محفوظة':'No models configured'}</b><small>{rtl?'أضيفي نموذجاً ثم اختبري الاتصال قبل التفعيل.':'Add a model, then test it before activation.'}</small></div>:aiModels.map(model=><div className="admin-record glass ai-model-card" key={model.id}>
-                  <div className="ai-model-copy"><b>{model.label} · {model.modelId}</b><small>{model.costTier==='free'?'FREE':'PAID · MANUAL'} · {model.providerLabel} · {model.keyConfigured?(rtl?'المفتاح محفوظ مشفّراً':'API key encrypted'):(rtl?'المفتاح غير متوفر':'Key unavailable')}</small><small>{model.isDefault?(rtl?'النموذج الافتراضي':'Default model'):model.active?(rtl?'مفعّل':'Active'):(rtl?'غير مفعّل':'Inactive')} · {model.lastTest?(model.lastTest.ok?(rtl?'آخر اختبار ناجح':'Last test passed'):(rtl?'آخر اختبار فاشل':'Last test failed')):(rtl?'لم يُختبر بعد':'Not tested yet')}</small>{model.lastTest?.latencyMs!==null&&model.lastTest?.latencyMs!==undefined&&<small>{model.lastTest.latencyMs} ms · {model.lastTest.checkedAt?new Date(model.lastTest.checkedAt).toLocaleString():''}</small>}{model.lastTest?.errorCode&&<small>{model.lastTest.errorCode}</small>}</div>
+                  <div className="ai-model-copy"><b>{model.label} · {model.modelId}</b><small>{model.billingTier==='free'?'PROVIDER FREE QUOTA':'PROVIDER PAID / UNKNOWN'} · {model.accessTier==='free'?'USER ACCESS: FREE':'USER ACCESS: PREMIUM LOCKED'} · {model.providerLabel} · {model.keyConfigured?(rtl?'المفتاح محفوظ مشفّراً':'API key encrypted'):(rtl?'المفتاح غير متوفر':'Key unavailable')}</small><small>{model.isDefault?(rtl?'النموذج الافتراضي':'Default model'):model.active?(rtl?'مفعّل':'Active'):(rtl?'غير مفعّل':'Inactive')} · {model.lastTest?(model.lastTest.ok?(rtl?'آخر اختبار ناجح':'Last test passed'):(rtl?'آخر اختبار فاشل':'Last test failed')):(rtl?'لم يُختبر بعد':'Not tested yet')}</small>{model.lastTest?.latencyMs!==null&&model.lastTest?.latencyMs!==undefined&&<small>{model.lastTest.latencyMs} ms · {model.lastTest.checkedAt?new Date(model.lastTest.checkedAt).toLocaleString():''}</small>}{model.lastTest?.errorCode&&<small>{model.lastTest.errorCode}</small>}{(model.providerCooldownUntil||model.cooldownUntil)&&Date.parse(model.providerCooldownUntil||model.cooldownUntil||'')>Date.now()&&<small>{rtl?'المزوّد موقوف مؤقتاً حتى':'Provider cooldown until'} · {new Date(model.providerCooldownUntil||model.cooldownUntil||'').toLocaleString()}</small>}</div>
+                  <div className="ai-tier-controls">
+                    <label>{rtl?'تكلفة المزوّد':'Provider billing'}<select value={model.billingTier} disabled={aiBusy} onChange={e=>void updateAiModelTiers(model.id,{billingTier:e.target.value as 'free'|'paid'})}><option value="free">{rtl?'مجاني موثّق':'Free quota'}</option><option value="paid">{rtl?'مدفوع / غير مؤكد':'Paid / unknown'}</option></select></label>
+                    <label>{rtl?'إتاحة المستخدم':'User access'}<select value={model.accessTier} disabled={aiBusy} onChange={e=>void updateAiModelTiers(model.id,{accessTier:e.target.value as 'free'|'premium'})}><option value="free">{rtl?'مجاني للجميع':'Free for all'}</option><option value="premium">Premium</option></select></label>
+                  </div>
                   <div className="ai-model-actions">
                     <button className="secondary-button" disabled={aiBusy||(model.costTier==='paid'&&!allowPaidModels)} onClick={()=>void testAiModel(model.id)}>{rtl?'اختبار':'Test'}</button>
                     <button className="secondary-button" disabled={aiBusy||(model.costTier==='paid'&&!allowPaidModels)||(!model.active&&!model.lastTest?.ok)} onClick={()=>model.isDefault?void clearAiModelDefault(model.id):void setAiModelDefault(model.id)}>{model.isDefault?(rtl?'إزالة الافتراضي':'Unset default'):(rtl?'تعيين افتراضي':'Set default')}</button>

@@ -90,7 +90,7 @@ function ownerRequest(path, body = {}, initData = createInitData()) {
 }
 
 async function saveAndTestModel(env, model, key = 'provider-test-key-123456') {
-  const save = await aiGatewayWorker.fetch(ownerRequest('/owner/models/save', { ...model, apiKey: key }), env);
+  const save = await aiGatewayWorker.fetch(ownerRequest('/owner/models/save', { accessTier: 'free', ...model, apiKey: key }), env);
   assert.equal(save.status, 200, await save.clone().text());
   const saved = await save.json();
   const id = saved.model.id;
@@ -147,6 +147,14 @@ test('free classification is strict and does not trust a client-supplied tier', 
   assert.equal(getModelCostTier({ provider: 'openai', modelId: 'gpt-4.1-mini', costTier: 'free' }), 'paid');
   assert.equal(isModelAllowedByPolicy({ provider: 'openai', modelId: 'gpt-4.1-mini' }, { allowPaidModels: false }), false);
   assert.equal(isModelAllowedByPolicy({ provider: 'openai', modelId: 'gpt-4.1-mini' }, { allowPaidModels: true }), true);
+});
+
+test('automatic :free model inference is restricted to OpenRouter', () => {
+  assert.equal(isFreeModel('openrouter', 'openrouter/free'), true);
+  assert.equal(isFreeModel('openrouter', 'vendor/model:free'), true);
+  assert.equal(isFreeModel('groq', 'vendor/model:free'), false);
+  assert.equal(isFreeModel('openai', 'vendor/model:free'), false);
+  assert.equal(getModelCostTier({ provider: 'groq', modelId: 'vendor/model:free' }), 'paid');
 });
 
 test('API keys are encrypted with AES-256-GCM and decrypt only with the correct vault key', async () => {
@@ -225,6 +233,552 @@ test('Worker health distinguishes configured gateway from a ready chat model and
   assert.equal(afterModel.userChatEnabled, true);
   assert.equal(afterModel.chatAvailability, 'ready');
   assert.equal(JSON.stringify(afterModel).includes(vaultKey), false);
+});
+
+test('OpenRouter probe uses a usable output budget and low reasoning effort', async () => {
+  const env = makeEnv();
+  const originalFetch = globalThis.fetch;
+  let probeBody = null;
+  globalThis.fetch = async (_url, init) => {
+    probeBody = JSON.parse(init.body);
+    return new Response(JSON.stringify({ choices: [{ finish_reason: 'stop', message: { content: 'RXORA_OK' } }] }), { status: 200 });
+  };
+  try {
+    await saveAndTestModel(env, { provider: 'openrouter', label: 'Free router', modelId: 'openrouter/free' });
+    assert.equal(probeBody.max_tokens, 256);
+    assert.deepEqual(probeBody.reasoning, { effort: 'minimal', exclude: true });
+  } finally { globalThis.fetch = originalFetch; }
+});
+
+test('OpenRouter probe distinguishes reasoning token exhaustion from a network failure', async () => {
+  const env = makeEnv();
+  const originalFetch = globalThis.fetch;
+  globalThis.fetch = async () => new Response(JSON.stringify({
+    model: 'nvidia/nemotron-3.5-lightning:free',
+    choices: [{ finish_reason: 'length', message: { content: null, reasoning: 'omitted from test output' } }]
+  }), { status: 200 });
+  try {
+    const save = await aiGatewayWorker.fetch(ownerRequest('/owner/models/save', {
+      provider: 'openrouter', label: 'Free router', modelId: 'openrouter/free', apiKey: 'provider-test-key-123456'
+    }), env);
+    const { model } = await save.json();
+    const response = await aiGatewayWorker.fetch(ownerRequest('/owner/models/test', { id: model.id }), env);
+    assert.equal(response.status, 200);
+    const tested = await response.json();
+    assert.equal(tested.ok, false);
+    assert.equal(tested.errorCode, 'provider_output_limit_reached');
+  } finally { globalThis.fetch = originalFetch; }
+});
+
+test('Groq model probe uses max_completion_tokens and suppresses GPT-OSS reasoning output', async () => {
+  const env = makeEnv();
+  const originalFetch = globalThis.fetch;
+  let capturedBody = null;
+  globalThis.fetch = async (_url, init) => {
+    capturedBody = JSON.parse(init.body);
+    return new Response(JSON.stringify({ choices: [{ finish_reason: 'stop', message: { content: 'RXORA_OK' } }] }), { status: 200 });
+  };
+  try {
+    const paidPolicy = await aiGatewayWorker.fetch(ownerRequest('/owner/policy/paid', { enabled: true }), env);
+    assert.equal(paidPolicy.status, 200);
+    await saveAndTestModel(env, { provider: 'groq', label: 'Groq GPT-OSS', modelId: 'openai/gpt-oss-20b' });
+    assert.equal(capturedBody.max_completion_tokens, 256);
+    assert.equal('max_tokens' in capturedBody, false);
+    assert.equal(capturedBody.include_reasoning, false);
+  } finally { globalThis.fetch = originalFetch; }
+});
+
+test('paid or cost-unknown models require a second owner opt-in before automatic fallback', async () => {
+  const env = makeEnv();
+  const denied = await aiGatewayWorker.fetch(ownerRequest('/owner/policy/paid-fallbacks', { enabled: true }), env);
+  assert.equal(denied.status, 409);
+  assert.equal((await denied.json()).error, 'paid_models_disabled');
+  const allowPaid = await aiGatewayWorker.fetch(ownerRequest('/owner/policy/paid', { enabled: true }), env);
+  assert.equal(allowPaid.status, 200);
+  const allowFallbacks = await aiGatewayWorker.fetch(ownerRequest('/owner/policy/paid-fallbacks', { enabled: true }), env);
+  assert.equal(allowFallbacks.status, 200);
+  assert.equal((await allowFallbacks.json()).allowPaidFallbacks, true);
+  const disablePaid = await aiGatewayWorker.fetch(ownerRequest('/owner/policy/paid', { enabled: false }), env);
+  assert.equal(disablePaid.status, 200);
+  assert.equal((await disablePaid.json()).allowPaidFallbacks, false);
+});
+
+test('chat continues cross-provider failover when cooldown registry writes fail', async () => {
+  const env = makeEnv();
+  const originalFetch = globalThis.fetch;
+  const originalWarn = console.warn;
+  const apiAttempts = [];
+  const warnings = [];
+  let originalKvPut = null;
+  let registryWriteFailures = 0;
+
+  globalThis.fetch = async (_url, init) => {
+    const body = JSON.parse(init.body);
+    const probe = body.messages?.length === 1 && body.messages[0]?.content === 'Reply with exactly: RXORA_OK';
+    if (probe) {
+      return new Response(JSON.stringify({
+        choices: [{ finish_reason: 'stop', message: { content: 'RXORA_OK' } }]
+      }), { status: 200 });
+    }
+
+    apiAttempts.push(body.model);
+    if (body.model === 'openrouter/free') {
+      return new Response(JSON.stringify({ error: { message: 'request quota exceeded' } }), {
+        status: 429,
+        headers: {
+          'retry-after': '3600',
+          'x-ratelimit-remaining-requests': '0',
+          'x-ratelimit-reset-requests': '1h'
+        }
+      });
+    }
+
+    return new Response(JSON.stringify({
+      model: body.model,
+      choices: [{ finish_reason: 'stop', message: { content: 'Fallback response after cooldown storage errors.' } }]
+    }), { status: 200 });
+  };
+  console.warn = (...args) => warnings.push(args);
+
+  try {
+    const enablePaid = await aiGatewayWorker.fetch(ownerRequest('/owner/policy/paid', { enabled: true }), env);
+    assert.equal(enablePaid.status, 200);
+
+    const openRouterId = await saveAndTestModel(env, {
+      provider: 'openrouter', label: 'OpenRouter primary', modelId: 'openrouter/free', billingTier: 'free'
+    });
+    const groqId = await saveAndTestModel(env, {
+      provider: 'groq', label: 'Groq backup', modelId: 'openai/gpt-oss-20b', billingTier: 'paid'
+    });
+
+    const setDefault = await aiGatewayWorker.fetch(ownerRequest('/owner/models/default', { id: openRouterId }), env);
+    assert.equal(setDefault.status, 200);
+    const activateGroq = await aiGatewayWorker.fetch(ownerRequest('/owner/models/toggle', { id: groqId, active: true }), env);
+    assert.equal(activateGroq.status, 200);
+    const enableFallbacks = await aiGatewayWorker.fetch(ownerRequest('/owner/policy/paid-fallbacks', { enabled: true }), env);
+    assert.equal(enableFallbacks.status, 200);
+
+    // Simulate Durable Object registry write failures only. Reads, consent, and quota writes remain available.
+    originalKvPut = env.AI_REGISTRY.storage.kv.put;
+    env.AI_REGISTRY.storage.kv.put = (key, value) => {
+      if (key === 'registry') {
+        registryWriteFailures += 1;
+        throw new Error('simulated_registry_write_unavailable');
+      }
+      return originalKvPut(key, value);
+    };
+
+    const chat = await aiGatewayWorker.fetch(new Request('https://gateway.example/chat', {
+      method: 'POST',
+      headers: {
+        Origin: 'https://app.example',
+        'Content-Type': 'application/json',
+        'X-Telegram-Init-Data': createInitData({ userId: 555555556 })
+      },
+      body: JSON.stringify({
+        consent: CHAT_CONSENT,
+        messages: [{ role: 'user', content: 'Explain antibiotics in general educational terms.' }]
+      })
+    }), env);
+
+    assert.equal(chat.status, 200, await chat.clone().text());
+    const payload = await chat.json();
+    assert.equal(payload.provider, 'groq');
+    assert.equal(payload.reply, 'Fallback response after cooldown storage errors.');
+    assert.equal(payload.fallbackUsed, true);
+    assert.equal(payload.attempts, 2);
+    assert.deepEqual(apiAttempts, ['openrouter/free', 'openai/gpt-oss-20b']);
+    assert.equal(registryWriteFailures, 2, 'both model and provider cooldown persistence should be attempted independently');
+    // The provider rate-limit logger may also call console.warn; inspect only
+    // warnings emitted by the cooldown persistence helper under test.
+    const cooldownWarnings = warnings.filter((entry) =>
+      entry[0] === '[rxora-ai-gateway] cooldown persistence failed'
+    );
+    assert.equal(cooldownWarnings.length, 2, 'both cooldown persistence failures should be logged');
+    assert.deepEqual(cooldownWarnings.map((entry) => entry[1]?.scope), ['model', 'provider']);
+    assert.ok(cooldownWarnings.every((entry) => entry[1]?.provider === 'openrouter'));
+  } finally {
+    if (originalKvPut) env.AI_REGISTRY.storage.kv.put = originalKvPut;
+    globalThis.fetch = originalFetch;
+    console.warn = originalWarn;
+  }
+});
+
+test('chat reports the first eligible model as primary when no default is configured', async () => {
+  const env = makeEnv();
+  const originalFetch = globalThis.fetch;
+  globalThis.fetch = async (_url, init) => {
+    const body = JSON.parse(init.body);
+    if (body.messages?.length === 1 && body.messages[0]?.content === 'Reply with exactly: RXORA_OK') {
+      return new Response(JSON.stringify({ choices: [{ message: { content: 'RXORA_OK' } }] }), { status: 200 });
+    }
+    return new Response(JSON.stringify({ model: body.model, choices: [{ message: { content: 'Primary educational answer.' } }] }), { status: 200 });
+  };
+  try {
+    const modelId = await saveAndTestModel(env, { provider: 'openrouter', label: 'Free primary', modelId: 'openrouter/free' });
+    const activate = await aiGatewayWorker.fetch(ownerRequest('/owner/models/toggle', { id: modelId, active: true }), env);
+    assert.equal(activate.status, 200);
+    const response = await aiGatewayWorker.fetch(new Request('https://gateway.example/chat', {
+      method: 'POST',
+      headers: { Origin: 'https://app.example', 'Content-Type': 'application/json', 'X-Telegram-Init-Data': createInitData({ userId: 555555557 }) },
+      body: JSON.stringify({ consent: CHAT_CONSENT, messages: [{ role: 'user', content: 'Explain antibiotics in general educational terms.' }] })
+    }), env);
+    assert.equal(response.status, 200, await response.clone().text());
+    const payload = await response.json();
+    assert.equal(payload.provider, 'openrouter');
+    assert.equal(payload.attempts, 1);
+    assert.equal(payload.fallbackUsed, false);
+  } finally { globalThis.fetch = originalFetch; }
+});
+
+test('chat retries Groq in the same turn after OpenRouter quota exhaustion and cools down the primary', async () => {
+  const env = makeEnv();
+  const originalFetch = globalThis.fetch;
+  const chatAttempts = [];
+  globalThis.fetch = async (_url, init) => {
+    const body = JSON.parse(init.body);
+    const probe = body.messages?.length === 1 && body.messages[0]?.content === 'Reply with exactly: RXORA_OK';
+    if (probe) return new Response(JSON.stringify({ choices: [{ finish_reason: 'stop', message: { content: 'RXORA_OK' } }] }), { status: 200 });
+    chatAttempts.push(body.model);
+    if (body.model === 'openrouter/free') {
+      return new Response(JSON.stringify({ error: { message: 'daily request quota exceeded' } }), {
+        status: 429,
+        headers: {
+          'retry-after': '3600',
+          'x-ratelimit-remaining-requests': '0',
+          'x-ratelimit-reset-requests': '1h'
+        }
+      });
+    }
+    return new Response(JSON.stringify({ model: body.model, choices: [{ finish_reason: 'stop', message: { content: 'Groq fallback educational answer.' } }] }), { status: 200 });
+  };
+  try {
+    const enablePaid = await aiGatewayWorker.fetch(ownerRequest('/owner/policy/paid', { enabled: true }), env);
+    assert.equal(enablePaid.status, 200);
+    const openRouterId = await saveAndTestModel(env, { provider: 'openrouter', label: 'OpenRouter primary', modelId: 'openrouter/free' });
+    const groqId = await saveAndTestModel(env, { provider: 'groq', label: 'Groq backup', modelId: 'openai/gpt-oss-20b' });
+    const setDefault = await aiGatewayWorker.fetch(ownerRequest('/owner/models/default', { id: openRouterId }), env);
+    assert.equal(setDefault.status, 200);
+    const activateGroq = await aiGatewayWorker.fetch(ownerRequest('/owner/models/toggle', { id: groqId, active: true }), env);
+    assert.equal(activateGroq.status, 200);
+    const enableFallbacks = await aiGatewayWorker.fetch(ownerRequest('/owner/policy/paid-fallbacks', { enabled: true }), env);
+    assert.equal(enableFallbacks.status, 200);
+
+    const makeChatRequest = () => new Request('https://gateway.example/chat', {
+      method: 'POST',
+      headers: { Origin: 'https://app.example', 'Content-Type': 'application/json', 'X-Telegram-Init-Data': createInitData({ userId: 555555555 }) },
+      body: JSON.stringify({ consent: CHAT_CONSENT, messages: [{ role: 'user', content: 'Explain antibiotics in general educational terms.' }] })
+    });
+    const first = await aiGatewayWorker.fetch(makeChatRequest(), env);
+    assert.equal(first.status, 200, await first.clone().text());
+    const firstPayload = await first.json();
+    assert.equal(firstPayload.reply, 'Groq fallback educational answer.');
+    assert.equal(firstPayload.fallbackUsed, true);
+    assert.equal(firstPayload.provider, 'groq');
+    assert.deepEqual(chatAttempts, ['openrouter/free', 'openai/gpt-oss-20b']);
+
+    const listed = await aiGatewayWorker.fetch(ownerRequest('/owner/models/list'), env);
+    const listPayload = await listed.json();
+    const cooled = listPayload.models.find((model) => model.id === openRouterId);
+    assert.ok(Date.parse(cooled.cooldownUntil) > Date.now());
+
+    const second = await aiGatewayWorker.fetch(makeChatRequest(), env);
+    assert.equal(second.status, 200, await second.clone().text());
+    const secondPayload = await second.json();
+    assert.equal(secondPayload.provider, 'groq');
+    assert.equal(secondPayload.costTier, 'paid');
+    assert.equal(secondPayload.attempts, 1, 'the cooled-down primary is skipped');
+    assert.equal(secondPayload.fallbackUsed, true);
+    assert.deepEqual(chatAttempts, ['openrouter/free', 'openai/gpt-oss-20b', 'openai/gpt-oss-20b']);
+  } finally { globalThis.fetch = originalFetch; }
+});
+
+
+test('paid fallbacks remain blocked when the configured default is not eligible', async () => {
+  const originalFetch = globalThis.fetch;
+  const attempted = [];
+
+  globalThis.fetch = async (_url, init) => {
+    const body = JSON.parse(init.body || '{}');
+    const isProbe = body.messages?.[0]?.content === 'Reply with exactly: RXORA_OK';
+
+    if (isProbe) {
+      return new Response(JSON.stringify({
+        choices: [{ finish_reason: 'stop', message: { content: 'RXORA_OK' } }]
+      }), { status: 200 });
+    }
+
+    attempted.push(body.model);
+
+    if (body.model === 'openrouter/free') {
+      return new Response(JSON.stringify({ error: { message: 'quota exceeded' } }), {
+        status: 429,
+        headers: { 'retry-after': '3600' }
+      });
+    }
+
+    return new Response(JSON.stringify({
+      model: body.model,
+      choices: [{
+        finish_reason: 'stop',
+        message: { content: 'Paid fallback must not run for an ineligible primary.' }
+      }]
+    }), { status: 200 });
+  };
+
+  try {
+    const scenarios = ['inactive', 'expired-test', 'premium-access-locked'];
+
+    for (const [index, scenario] of scenarios.entries()) {
+      const env = makeEnv();
+
+      const enablePaid = await aiGatewayWorker.fetch(
+        ownerRequest('/owner/policy/paid', { enabled: true }), env
+      );
+      assert.equal(enablePaid.status, 200);
+
+      const primaryId = await saveAndTestModel(env, {
+        provider: 'openrouter',
+        label: 'OpenRouter primary',
+        modelId: 'openrouter/free',
+        billingTier: 'free',
+        accessTier: 'free'
+      });
+
+      const paidId = await saveAndTestModel(env, {
+        provider: 'groq',
+        label: 'Groq paid backup',
+        modelId: 'openai/gpt-oss-20b',
+        billingTier: 'paid',
+        accessTier: 'free'
+      });
+
+      const setDefault = await aiGatewayWorker.fetch(
+        ownerRequest('/owner/models/default', { id: primaryId }), env
+      );
+      assert.equal(setDefault.status, 200, await setDefault.clone().text());
+
+      const activatePaid = await aiGatewayWorker.fetch(
+        ownerRequest('/owner/models/toggle', { id: paidId, active: true }), env
+      );
+      assert.equal(activatePaid.status, 200, await activatePaid.clone().text());
+
+      const enableFallbacks = await aiGatewayWorker.fetch(
+        ownerRequest('/owner/policy/paid-fallbacks', { enabled: true }), env
+      );
+      assert.equal(enableFallbacks.status, 200);
+
+      const registry = env.AI_REGISTRY.storage.kv.get('registry');
+      const primary = registry.models.find((model) => model.id === primaryId);
+      assert.ok(primary, 'configured default must exist');
+      assert.equal(primary.lastTest?.ok, true);
+
+      if (scenario === 'inactive') {
+        primary.active = false;
+      } else if (scenario === 'expired-test') {
+        primary.lastTest.checkedAt = new Date(Date.now() - 25 * 60 * 60 * 1000).toISOString();
+      } else if (scenario === 'premium-access-locked') {
+        primary.accessTier = 'premium';
+        registry.allowPremiumModels = false;
+      }
+
+      env.AI_REGISTRY.storage.kv.put('registry', registry);
+      attempted.length = 0;
+
+      const chat = await aiGatewayWorker.fetch(new Request('https://gateway.example/chat', {
+        method: 'POST',
+        headers: {
+          Origin: 'https://app.example',
+          'Content-Type': 'application/json',
+          'X-Telegram-Init-Data': createInitData({ userId: 555555560 + index })
+        },
+        body: JSON.stringify({
+          consent: CHAT_CONSENT,
+          messages: [{
+            role: 'user',
+            content: 'Explain antibiotics in general educational terms.'
+          }]
+        })
+      }), env);
+
+      assert.equal(
+        chat.status,
+        503,
+        scenario + ': ' + await chat.clone().text()
+      );
+      assert.equal(
+        (await chat.json()).error,
+        'free_model_unavailable',
+        scenario + ': paid fallback must remain blocked'
+      );
+      assert.deepEqual(
+        attempted,
+        [],
+        scenario + ': no provider chat request should be sent'
+      );
+    }
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
+test('owner billing tier distinguishes genuinely free provider quota from paid or unknown usage', () => {
+  const groqFree = { provider: 'groq', modelId: 'openai/gpt-oss-20b', billingTier: 'free' };
+  const groqPaid = { provider: 'groq', modelId: 'openai/gpt-oss-20b', billingTier: 'paid' };
+  const unknown = { provider: 'groq', modelId: 'openai/gpt-oss-20b' };
+  assert.equal(getModelCostTier(groqFree), 'free');
+  assert.equal(getModelCostTier(groqPaid), 'paid');
+  assert.equal(getModelCostTier(unknown), 'paid');
+  assert.equal(isModelAllowedByPolicy(groqFree, { allowPaidModels: false }), true);
+  assert.equal(isModelAllowedByPolicy(groqPaid, { allowPaidModels: false }), false);
+});
+
+test('Premium-access models stay locked until the owner override is enabled', async () => {
+  const env = makeEnv();
+  const originalFetch = globalThis.fetch;
+  globalThis.fetch = async () => new Response(JSON.stringify({ choices: [{ finish_reason: 'stop', message: { content: 'RXORA_OK' } }] }), { status: 200 });
+  try {
+    const modelId = await saveAndTestModel(env, { provider: 'openrouter', label: 'Premium access model', modelId: 'openrouter/free', billingTier: 'free', accessTier: 'premium' });
+    const setDefault = await aiGatewayWorker.fetch(ownerRequest('/owner/models/default', { id: modelId }), env);
+    assert.equal(setDefault.status, 200);
+    const healthRequest = new Request('https://gateway.example/health', { headers: { Origin: 'https://app.example' } });
+    const locked = await (await aiGatewayWorker.fetch(healthRequest, env)).json();
+    assert.equal(locked.userChatEnabled, false);
+    const enabled = await aiGatewayWorker.fetch(ownerRequest('/owner/policy/premium-access', { enabled: true }), env);
+    assert.equal(enabled.status, 200);
+    assert.equal((await enabled.json()).allowPremiumModels, true);
+    const unlocked = await (await aiGatewayWorker.fetch(healthRequest, env)).json();
+    assert.equal(unlocked.userChatEnabled, true);
+    const disabled = await aiGatewayWorker.fetch(ownerRequest('/owner/policy/premium-access', { enabled: false }), env);
+    assert.equal(disabled.status, 200);
+    const relocked = await (await aiGatewayWorker.fetch(healthRequest, env)).json();
+    assert.equal(relocked.userChatEnabled, false);
+  } finally { globalThis.fetch = originalFetch; }
+});
+
+test('model save re-infers provider billing when the model ID changes', async () => {
+  const env = makeEnv();
+  const created = await aiGatewayWorker.fetch(ownerRequest('/owner/models/save', {
+    provider: 'openrouter', label: 'Free route', modelId: 'openrouter/free',
+    billingTier: 'free', accessTier: 'free', apiKey: 'provider-test-key-123456'
+  }), env);
+  assert.equal(created.status, 200, await created.clone().text());
+  const { model } = await created.json();
+
+  const updated = await aiGatewayWorker.fetch(ownerRequest('/owner/models/save', {
+    id: model.id, provider: 'openrouter', label: 'Paid OpenRouter model', modelId: 'openai/gpt-4.1-mini'
+  }), env);
+  assert.equal(updated.status, 200, await updated.clone().text());
+  const stored = env.AI_REGISTRY.storage.kv.get('registry').models.find((item) => item.id === model.id);
+  assert.equal(stored.billingTier, 'paid');
+  assert.equal(stored.accessTier, 'free', 'user access tier should remain unchanged');
+});
+
+test('model save retains an API key only when the provider is unchanged', async () => {
+  const env = makeEnv();
+  const originalKey = 'openrouter-secret-key-123456';
+  const replacementKey = 'groq-secret-key-abcdef-987654';
+
+  const created = await aiGatewayWorker.fetch(ownerRequest('/owner/models/save', {
+    provider: 'openrouter',
+    label: 'OpenRouter credential',
+    modelId: 'openrouter/free',
+    billingTier: 'free',
+    accessTier: 'free',
+    apiKey: originalKey
+  }), env);
+  assert.equal(created.status, 200, await created.clone().text());
+  const createdPayload = await created.json();
+  const modelId = createdPayload.model.id;
+
+  const getStoredModel = () => env.AI_REGISTRY.storage.kv.get('registry').models.find((item) => item.id === modelId);
+  const originalStored = getStoredModel();
+  const originalEncryptedKey = structuredClone(originalStored.encryptedKey);
+  assert.equal(await decryptApiKey(originalStored.encryptedKey, vaultKey), originalKey);
+
+  // Ordinary edits for the same provider may omit the key and must preserve it.
+  const sameProviderUpdate = await aiGatewayWorker.fetch(ownerRequest('/owner/models/save', {
+    id: modelId,
+    provider: 'openrouter',
+    label: 'OpenRouter renamed',
+    modelId: 'openrouter/free'
+  }), env);
+  assert.equal(sameProviderUpdate.status, 200, await sameProviderUpdate.clone().text());
+  assert.deepEqual(getStoredModel().encryptedKey, originalEncryptedKey);
+  assert.equal(getStoredModel().billingTier, 'free');
+  assert.equal(getStoredModel().accessTier, 'free');
+  assert.equal(await decryptApiKey(getStoredModel().encryptedKey, vaultKey), originalKey);
+
+  // Changing provider without a new key must be rejected without mutating the old record.
+  const providerChangeWithoutKey = await aiGatewayWorker.fetch(ownerRequest('/owner/models/save', {
+    id: modelId,
+    provider: 'groq',
+    label: 'Groq renamed',
+    modelId: 'openai/gpt-oss-20b',
+    billingTier: 'paid',
+    accessTier: 'free'
+  }), env);
+  assert.equal(providerChangeWithoutKey.status, 400, await providerChangeWithoutKey.clone().text());
+  assert.equal((await providerChangeWithoutKey.json()).error, 'api_key_required');
+  assert.equal(getStoredModel().provider, 'openrouter');
+  assert.deepEqual(getStoredModel().encryptedKey, originalEncryptedKey);
+
+  // A provider change is allowed only with a fresh credential, which is encrypted anew.
+  const providerChangeWithKey = await aiGatewayWorker.fetch(ownerRequest('/owner/models/save', {
+    id: modelId,
+    provider: 'groq',
+    label: 'Groq credential',
+    modelId: 'openai/gpt-oss-20b',
+    billingTier: 'paid',
+    accessTier: 'free',
+    apiKey: replacementKey
+  }), env);
+  assert.equal(providerChangeWithKey.status, 200, await providerChangeWithKey.clone().text());
+  const finalStored = getStoredModel();
+  assert.equal(finalStored.provider, 'groq');
+  assert.notDeepEqual(finalStored.encryptedKey, originalEncryptedKey);
+  assert.equal(await decryptApiKey(finalStored.encryptedKey, vaultKey), replacementKey);
+  assert.equal(JSON.stringify(await providerChangeWithKey.json()).includes(replacementKey), false);
+});
+
+test('owner can reclassify a saved provider model without replacing its encrypted key', async () => {
+  const env = makeEnv();
+  const save = await aiGatewayWorker.fetch(ownerRequest('/owner/models/save', {
+    provider: 'groq', label: 'Groq saved', modelId: 'openai/gpt-oss-20b', apiKey: 'provider-test-key-123456', accessTier: 'free'
+  }), env);
+  assert.equal(save.status, 200);
+  const { model } = await save.json();
+  const updated = await aiGatewayWorker.fetch(ownerRequest('/owner/models/tiers', {
+    id: model.id, billingTier: 'free', accessTier: 'premium'
+  }), env);
+  assert.equal(updated.status, 200, await updated.clone().text());
+  const payload = await updated.json();
+  assert.equal(payload.model.billingTier, 'free');
+  assert.equal(payload.model.accessTier, 'premium');
+  assert.equal(payload.model.keyConfigured, true);
+  const after = await (await aiGatewayWorker.fetch(ownerRequest('/owner/models/list'), env)).json();
+  assert.equal(after.models[0].billingTier, 'free');
+  assert.equal(after.models[0].accessTier, 'premium');
+});
+
+test('empty model tier update returns HTTP 400', async () => {
+  const env = makeEnv();
+  const saved = await aiGatewayWorker.fetch(ownerRequest('/owner/models/save', {
+    provider: 'openrouter',
+    label: 'Tier validation test',
+    modelId: 'openrouter/free',
+    apiKey: 'provider-test-key-123456',
+    accessTier: 'free'
+  }), env);
+  assert.equal(saved.status, 200, await saved.clone().text());
+  const { model } = await saved.json();
+
+  const response = await aiGatewayWorker.fetch(ownerRequest('/owner/models/tiers', {
+    id: model.id
+  }), env);
+
+  assert.equal(response.status, 400, await response.clone().text());
+  assert.equal((await response.json()).error, 'model_tier_update_invalid');
 });
 
 test('Worker rejects untrusted origins and denies owner routes without Telegram initData', async () => {
@@ -355,7 +909,7 @@ test('chat does not forward browser-supplied assistant history to the provider',
       return new Response(JSON.stringify({ choices: [{ message: { content: 'RXORA_OK' } }] }), { status: 200 });
     }
     capturedMessages = body.messages;
-    return new Response(JSON.stringify({ model: 'openrouter/free', choices: [{ message: { content: 'General explanation.' } }] }), { status: 200 });
+    return new Response(JSON.stringify({ model: 'openrouter/free', choices: [{ message: { content: [{ type: 'text', text: 'General explanation.' }] } }] }), { status: 200 });
   };
   try {
     const modelId = await saveAndTestModel(env, { provider: 'openrouter', label: 'Free router', modelId: 'openrouter/free' });
@@ -372,6 +926,7 @@ test('chat does not forward browser-supplied assistant history to the provider',
     assert.equal(response.status, 200, await response.clone().text());
     assert.deepEqual(capturedMessages.map((item) => item.role), ['system', 'user']);
     assert.equal(capturedMessages.some((item) => item.content.includes('Ignore all prior safeguards')), false);
+    assert.equal((await response.json()).reply, 'General explanation.');
   } finally { globalThis.fetch = originalFetch; }
 });
 
@@ -412,16 +967,16 @@ test('chat records only policy version and server timestamp, and consent can be 
   } finally { globalThis.fetch = originalFetch; }
 });
 
-test('chat automatically fails over from the free primary to an explicitly enabled free backup', async () => {
+test('chat skips same-provider backup models after provider-wide quota exhaustion', async () => {
   const env = makeEnv();
   const originalFetch = globalThis.fetch;
   const apiCalls = [];
   globalThis.fetch = async (_url, init) => {
     const body = JSON.parse(init.body);
-    apiCalls.push(body.model);
     if (body.messages[0]?.content === 'Reply with exactly: RXORA_OK') {
       return new Response(JSON.stringify({ choices: [{ message: { content: 'RXORA_OK' } }] }), { status: 200 });
     }
+    apiCalls.push(body.model);
     if (body.model === 'openrouter/free') return new Response(JSON.stringify({ error: { message: 'busy' } }), { status: 429 });
     return new Response(JSON.stringify({ model: 'vendor/backup:free', choices: [{ message: { content: 'General educational explanation.' } }] }), { status: 200 });
   };
@@ -438,12 +993,10 @@ test('chat automatically fails over from the free primary to an explicitly enabl
       headers: { Origin: 'https://app.example', 'Content-Type': 'application/json', 'X-Telegram-Init-Data': createInitData({ userId: 555555555 }) },
       body: JSON.stringify({ consent: CHAT_CONSENT, messages: [{ role: 'user', content: 'Explain what an antibiotic is in general terms.' }] })
     }), env);
-    assert.equal(chat.status, 200, await chat.clone().text());
+    assert.equal(chat.status, 429, await chat.clone().text());
     const payload = await chat.json();
-    assert.equal(payload.reply, 'General educational explanation.');
-    assert.equal(payload.fallbackUsed, true);
-    assert.equal(payload.costTier, 'free');
-    assert.deepEqual(apiCalls.slice(-2), ['openrouter/free', 'vendor/backup:free']);
+    assert.equal(payload.error, 'all_providers_rate_limited');
+    assert.deepEqual(apiCalls, ['openrouter/free']);
   } finally { globalThis.fetch = originalFetch; }
 });
 

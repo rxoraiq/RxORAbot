@@ -13,17 +13,26 @@ The Cloudflare Worker provides owner-only model administration and an authentica
 ## Free-first policy
 
 - Free is determined server-side only for OpenRouter `openrouter/free` and OpenRouter model IDs ending in `:free`.
-- All other provider/model combinations are treated as paid/unknown.
-- Paid models are blocked by default. The owner must explicitly enable paid access, test the model, and manually choose it as the default. Disabling paid access deactivates paid records and clears a paid default.
-- Paid models are never automatic fallbacks. If a manually selected paid primary is enabled and fails, only tested, active free models may be tried afterward.
-- The default recommended free route is `openrouter/free`; add a separate `:free` model for fallback.
+- All other provider/model combinations are treated as paid/unknown because RxORA cannot verify each provider account's billing tier. A provider may offer a free plan while charging on other plans or after usage limits.
+- Paid/unknown models are blocked by default. The owner must explicitly enable them before testing or activation. Disabling this policy deactivates paid/unknown records, clears a paid/unknown default, and disables paid/unknown fallback.
+- Paid/unknown models are never automatic fallbacks unless the owner separately enables the explicit paid/unknown fallback policy. Both switches must be enabled; eligible models must be active and have passed a connectivity test within the previous 24 hours.
+- The default recommended free route is `openrouter/free`; add another tested OpenRouter `:free` model or a separately approved provider as fallback.
+- The Groq preset uses `openai/gpt-oss-20b`. Model IDs change over time; verify them against Groq's current model catalogue before saving.
+
+## Model billing and user access
+
+- Every newly added model has two separate owner-selected tiers. Provider billing is either Free quota verified for that provider key/project or Paid/unknown; the latter remains blocked until the owner enables paid-provider use.
+- User access is either Free for all users or Premium locked. Premium models are excluded from chat until the owner enables the global Premium override. This override opens those models to everyone, not only subscribers.
+- Subscriber-only Premium access is not inferred from browser values. It requires a signed server-side entitlement from the Telegram Serverless backend and is intentionally not claimed as implemented in this phase.
 
 ## Automatic fallback and request limits
 
 - Candidates must be active and have a successful connectivity test within the previous 24 hours.
 - Fallback occurs for HTTP 408, 425, 429, 5xx, network/timeouts, and malformed or empty responses. A single chat request tries at most three candidates (the selected primary plus up to two fallbacks). It does not retry authentication, permission, or configuration errors.
+- After a provider returns HTTP 429, RxORA reads standard retry/rate-limit headers, stores a bounded per-model cooldown (maximum 24 hours), and skips that model until the indicated reset or a successful manual connectivity test. It never stores or displays provider error bodies or API keys.
+- Candidates from a different provider are preferred over another model on the same provider. Groq applies project-specific quotas where configured, while organization-level limits remain an overall ceiling; models and projects can therefore still share organization-level limits. A 429 response and its rate-limit headers determine the active cooldown.
 - RxORA limits chat to 5 prompts per Telegram user per UTC day and provider attempts to 40/day and 12/minute across both chat and connection probes. A fallback attempt consumes another provider-attempt slot.
-- OpenRouter free variants are subject to OpenRouter's own limits. Requests made with the same API key outside RxORA also consume the provider quota.
+- OpenRouter and Groq limits can include requests/day and tokens/day or minute limits. A fallback is attempted only while RxORA's own global provider-attempt budget remains available.
 
 ## Storage
 
