@@ -163,3 +163,19 @@ test('shared AI / OCR / dose envelope preserves provenance and forbids clinical 
   assert.equal(envelope.evidence[0].sourceId, 'FDA-OPENFDA-SPL');
   assert.throws(() => createMedicalKnowledgeEnvelope({ task: 'invent-dose' }), /Unsupported/);
 });
+
+test('central source IDs resolve while legacy uploaded-source IDs remain compatible', () => {
+  const who = getSourceById('WHO-AWARE-ANTIBIOTIC-BOOK-WEB-ANNEX-INFOGRAPHICS-2022-UPLOADED');
+  const bnf = getSourceById('BNF-85-MARCH-SEPTEMBER-2023-UPLOADED');
+  const bnfc = getSourceById('BNF-FOR-CHILDREN-2022-2023-UPLOADED');
+  assert.equal(who?.id, 'WHO-AWARE-ANTIBIOTIC-BOOK-WEB-ANNEX-INFOGRAPHICS-2022-UPLOADED');
+  assert.equal(who?.legacyId, 'WHO-AWARE-BOOK-2022-UPLOADED');
+  assert.equal(bnf?.id, 'BNF-85-MARCH-SEPTEMBER-2023-UPLOADED');
+  assert.equal(bnf?.legacyId, 'BNF-UPLOADED-MISMATCH');
+  assert.equal(bnfc?.id, 'BNF-FOR-CHILDREN-2022-2023-UPLOADED');
+  assert.equal(isSourceEligibleForCommercialIngestion(who), false);
+  assert.equal(isSourceEligibleForCommercialIngestion(bnf), false);
+  assert.equal(isSourceEligibleForCommercialIngestion(bnfc), false);
+  assert.equal(getSourceById('WHO-AWARE-BOOK-2022-UPLOADED')?.id, 'WHO-AWARE-BOOK-2022-UPLOADED');
+  assert.equal(getSourceById('BNF-UPLOADED-MISMATCH')?.id, 'BNF-UPLOADED-MISMATCH');
+});

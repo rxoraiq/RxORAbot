@@ -168,10 +168,10 @@ export const SOURCES = Object.freeze([
   },
   {
     id: 'BPAC-NZ-ANTIBIOTIC-GUIDE-2023-UPLOADED',
-    name: 'bpacnz Primary Care Antibiotic Guide 2023 - uploaded',
+    name: 'bpacnz Primary Care Antibiotic Guide 2024-3.5 - uploaded',
     publisher: 'bpacnz',
     localFile: 'Updated Antibiotic Guidelines.pdf',
-    publicationDate: '2023',
+    publicationDate: 'May 2024; version 2024-3.5 (copyright notice ©2023)',
     jurisdiction: ['NZ'],
     contentDomains: ['antibiotic-guidance-reference'],
     sourceKind: 'uploaded-copyrighted-guideline',
@@ -218,6 +218,25 @@ export const SOURCES = Object.freeze([
       'The filename and cover conflict with internal edition / copyright evidence.',
       'Do not use as a verified BNF 89 dataset or copy any monographs.',
       'Resolve provenance and obtain a legitimate current commercial data licence before any integration.'
+    ],
+    reviewedAt: REGISTRY_REVIEWED_AT
+  },
+  {
+    id: 'BNF-FOR-CHILDREN-2022-2023-UPLOADED',
+    name: 'BNF for Children (BNFC) 2022–2023 - uploaded',
+    publisher: 'BMJ Group / Pharmaceutical Press (Royal Pharmaceutical Society of Great Britain) / RCPCH Publications Ltd',
+    localFile: 'BNF for children 2022-2023 (1).pdf',
+    publicationDate: 'September 2022–2023',
+    jurisdiction: ['UK'],
+    contentDomains: ['paediatric-drug-monographs-reference', 'paediatric-dosage-reference-topics'],
+    sourceKind: 'uploaded-proprietary-paediatric-formulary',
+    useStatus: SOURCE_USE.COMMERCIAL_PERMISSION_REQUIRED,
+    ingestionStatus: 'excluded-from-content-ingestion',
+    commercialReuse: 'all rights reserved; prior written permission and appropriate licensing are required before reproduction or commercial inclusion',
+    limitations: [
+      'The uploaded edition identifies itself as BNF for Children, September 2022–2023, with 2022 copyright.',
+      'Do not reproduce paediatric monographs, treatment tables or dosing regimens without the required permission and licence.',
+      'UK formulary material is not, by itself, an Iraqi national guideline; local applicability and clinical review are required.'
     ],
     reviewedAt: REGISTRY_REVIEWED_AT
   },
@@ -355,8 +374,18 @@ export const SOURCES = Object.freeze([
   }
 ]);
 
+export const SOURCE_ID_ALIASES = Object.freeze({
+  'WHO-AWARE-ANTIBIOTIC-BOOK-WEB-ANNEX-INFOGRAPHICS-2022-UPLOADED': 'WHO-AWARE-BOOK-2022-UPLOADED',
+  'BNF-85-MARCH-SEPTEMBER-2023-UPLOADED': 'BNF-UPLOADED-MISMATCH'
+});
+
 export function getSourceById(sourceId) {
-  return SOURCES.find((source) => source.id === sourceId) ?? null;
+  const direct = SOURCES.find((source) => source.id === sourceId);
+  if (direct) return direct;
+  const legacyId = SOURCE_ID_ALIASES[sourceId];
+  if (!legacyId) return null;
+  const legacy = SOURCES.find((source) => source.id === legacyId);
+  return legacy ? Object.freeze({ ...legacy, id: sourceId, legacyId }) : null;
 }
 
 export function isSourceEligibleForCommercialIngestion(source) {
