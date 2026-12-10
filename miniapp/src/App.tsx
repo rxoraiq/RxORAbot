@@ -33,7 +33,7 @@ type Profile = {
 };
 type Billing = { plans: Plan[]; subscription: Profile['subscription']; isOwner: boolean; pricesPending: boolean };
 type AdminOverview = Record<string, number>;
-type AIProviderId = 'openai' | 'groq' | 'deepseek' | 'openrouter' | 'together' | 'mistral';
+type AIProviderId = 'openai' | 'groq' | 'deepseek' | 'openrouter' | 'together' | 'mistral' | 'zai' | 'cloudflare';
 type AIModelSummary = {
   id: string; provider: AIProviderId; providerLabel: string; label: string; modelId: string; costTier: 'free' | 'paid'; allowedByPolicy: boolean;
   active: boolean; isDefault: boolean; keyConfigured: boolean; cooldownUntil?: string | null; providerCooldownUntil?: string | null;
@@ -46,8 +46,27 @@ const AI_PROVIDER_OPTIONS: Array<{id:AIProviderId;label:string;example:string}> 
   {id:'deepseek',label:'DeepSeek',example:'deepseek-chat'},
   {id:'openrouter',label:'OpenRouter',example:'openrouter/free'},
   {id:'together',label:'Together AI',example:'meta-llama/Llama-3.3-70B-Instruct-Turbo'},
-  {id:'mistral',label:'Mistral AI',example:'mistral-small-latest'}
+  {id:'mistral',label:'Mistral AI',example:'mistral-small-latest'},
+  {id:'zai',label:'Z.AI',example:'glm-4.7-flash'},
+  {id:'cloudflare',label:'Cloudflare Workers AI',example:'@cf/zai-org/glm-4.7-flash'}
 ];
+const AI_MODEL_PRESETS: Array<{provider:AIProviderId;label:string;modelId:string;billingTier:'free'|'paid'}> = [
+  {provider:'openrouter',label:'Google Gemma 4 26B A4B · Free',modelId:'google/gemma-4-26b-a4b-it:free',billingTier:'free'},
+  {provider:'openrouter',label:'Google Gemma 4 31B · Free',modelId:'google/gemma-4-31b-it:free',billingTier:'free'},
+  {provider:'openrouter',label:'Baidu ERNIE 5.5 Flash Preview · Free',modelId:'baidu/ernie-5.5-flash-preview:free',billingTier:'free'},
+  {provider:'openrouter',label:'Meta Muse Ember 1.1 · Free',modelId:'meta/muse-ember-1.1:free',billingTier:'free'},
+  {provider:'openrouter',label:'NVIDIA Nemotron 3.5 Super VL · Free',modelId:'nvidia/nemotron-3.5-super-vl:free',billingTier:'free'},
+  {provider:'openrouter',label:'NVIDIA Nemotron 3.5 Lightning · Free',modelId:'nvidia/nemotron-3.5-lightning:free',billingTier:'free'},
+  {provider:'openrouter',label:'Recursive Flint 1.1 · Free',modelId:'recursive/flint-v1.1:free',billingTier:'free'},
+  {provider:'openrouter',label:'OpenAI GPT-OSS 20B · Free',modelId:'openai/gpt-oss-20b:free',billingTier:'free'},
+  {provider:'openrouter',label:'InclusionAI Ling 3.0 Tiny · Free',modelId:'inclusionai/ling-3.0-tiny:free',billingTier:'free'},
+  {provider:'openrouter',label:'NVIDIA Nemotron 3 Nano 30B A3B · Free',modelId:'nvidia/nemotron-3-nano-30b-a3b:free',billingTier:'free'},
+  {provider:'zai',label:'Z.AI GLM-4.7 Flash · $0/token',modelId:'glm-4.7-flash',billingTier:'free'},
+  {provider:'zai',label:'Z.AI GLM-4.5 Flash · $0/token',modelId:'glm-4.5-flash',billingTier:'free'},
+  {provider:'cloudflare',label:'Cloudflare Z.AI GLM-4.7 Flash · Free-plan quota',modelId:'@cf/zai-org/glm-4.7-flash',billingTier:'paid'},
+  {provider:'cloudflare',label:'Cloudflare Google Gemma 4 26B · Free-plan quota',modelId:'@cf/google/gemma-4-26b-a4b-it',billingTier:'paid'},
+  {provider:'cloudflare',label:'Cloudflare NVIDIA Nemotron 3 120B · Free-plan quota',modelId:'@cf/nvidia/nemotron-3-120b-a12b',billingTier:'paid'}
+]
 type AdminRecords = {
   subscriptions: Array<{id:number;tgId:number;planSlug:string;status:string;source:string;startsAt:number;endsAt:number;autoRenew:boolean;telegramChargeId:string|null}>;
   plans: Plan[];
@@ -1123,6 +1142,12 @@ export default function App() {
                     {AI_PROVIDER_OPTIONS.map(item=><option key={item.id} value={item.id}>{item.label}</option>)}
                   </select>
                 </label>
+                <label>{rtl?'اختيار نموذج جاهز':'Quick model preset'}
+                  <select defaultValue="" onChange={e=>{const preset=AI_MODEL_PRESETS.find(item=>item.provider===aiProvider&&item.modelId===e.target.value);if(preset){setAiModelLabel(preset.label);setAiModelId(preset.modelId);setAiBillingTier(preset.billingTier);setAiAccessTier('free');}}}>
+                    <option value="" disabled>{rtl?'اختاري نموذجاً جاهزاً':'Choose a model preset'}</option>
+                    {AI_MODEL_PRESETS.filter(item=>item.provider===aiProvider).map(item=><option key={item.modelId} value={item.modelId}>{item.label}</option>)}
+                  </select>
+                </label>
                 <label>{rtl?'تصنيف تكلفة المزوّد':'Provider billing tier'}
                   <select name="billingTier" value={aiBillingTier} onChange={e=>setAiBillingTier(e.target.value as 'free'|'paid')}>
                     <option value="free">{rtl?'مجاني ضمن حصة الحساب':'Free quota verified for this account'}</option>
@@ -1140,6 +1165,9 @@ export default function App() {
                 <label>{rtl?'معرّف النموذج لدى المزوّد':'Provider model ID'}<input name="modelId" value={aiModelId} onChange={e=>setAiModelId(e.target.value)} maxLength={120} required autoCapitalize="off" autoCorrect="off"/></label>
                 <label>{rtl?'مفتاح API':'Provider API key'}<input name="apiKey" type="password" autoComplete="new-password" required minLength={8} maxLength={1024} placeholder={rtl?'يُحفظ مشفّراً ولا يظهر مرة أخرى':'Encrypted on save; never shown again'}/></label>
                 <p className="micro-note">{rtl?'المفاتيح تُرسل عبر HTTPS وتُشفّر داخل Worker قبل تخزينها. لا تضعي المفتاح في ملفات التطبيق.':'Keys are sent over HTTPS and encrypted inside the Worker before storage. Never put a provider key in app files.'}</p>
+                {aiProvider==='openrouter'&&<p className="micro-note">{rtl?'النماذج المجانية تستخدم مفتاح OpenRouter نفسه؛ حدود :free الحالية 50 طلباً يومياً و20 طلباً بالدقيقة، وقد تُحتسب المحاولات الفاشلة.':'OpenRouter free variants reuse one key. Current :free limits are 50 requests/day and 20/minute; failed attempts may count.'}</p>}
+                {aiProvider==='zai'&&<p className="micro-note">{rtl?'GLM-4.7-Flash وGLM-4.5-Flash مدرجان مجاناً في تسعير Z.AI الحالي؛ حد الاستخدام العددي غير منشور، فراجعي لوحة Usage.':'GLM-4.7-Flash and GLM-4.5-Flash are listed at $0 in current Z.AI pricing; the numeric free allowance is not published, so monitor Usage.'}</p>}
+                {aiProvider==='cloudflare'&&<p className="micro-note">{rtl?'يتطلب سر Worker الاختياري CLOUDFLARE_ACCOUNT_ID ورمز API بصلاحية Workers AI: Read. الخطة المجانية تشمل 10,000 Neurons يومياً؛ بعد استنفادها تفشل الطلبات حتى إعادة الضبط، بينما قد تُحتسب تكلفة إضافية على Workers Paid.':'Requires the optional Worker secret CLOUDFLARE_ACCOUNT_ID and an API token with Workers AI: Read. Workers Free includes 10,000 Neurons/day and requests fail when exhausted; Workers Paid bills usage above that allowance at $0.011 per 1,000 Neurons.'}</p>}
                 <button className="primary-button" type="submit" disabled={aiBusy||aiGatewayStatus!=='online'}>{aiBusy?(rtl?'جارٍ التنفيذ…':'Working…'):(rtl?'حفظ النموذج':'Save model')}</button>
               </form>
               <div className="ai-model-list">

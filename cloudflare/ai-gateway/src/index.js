@@ -138,7 +138,10 @@ function validateStoredRegistry(registry) {
     ids.add(model.id);
     if (!Object.hasOwn(PROVIDERS, model.provider)) throw new Error('registry_data_corrupt');
     if (typeof model.label !== 'string' || !model.label.trim() || model.label.length > 60) throw new Error('registry_data_corrupt');
-    if (typeof model.modelId !== 'string' || !/^[A-Za-z0-9._:/-]{1,120}$/.test(model.modelId)) throw new Error('registry_data_corrupt');
+    const validModelId = model.provider === 'cloudflare'
+      ? /^@cf\/[A-Za-z0-9._:/-]{1,115}$/.test(model.modelId)
+      : /^[A-Za-z0-9._:/-]{1,120}$/.test(model.modelId);
+    if (typeof model.modelId !== 'string' || !validModelId) throw new Error('registry_data_corrupt');
     if (typeof model.active !== 'boolean') throw new Error('registry_data_corrupt');
     if (model.billingTier !== undefined && model.billingTier !== 'free' && model.billingTier !== 'paid') throw new Error('registry_data_corrupt');
     if (model.accessTier !== undefined && model.accessTier !== 'free' && model.accessTier !== 'premium') throw new Error('registry_data_corrupt');
@@ -291,10 +294,25 @@ function buildProviderRequestBody(model, messages, maxOutputTokens, temperature)
   return body;
 }
 
+function resolveProviderBaseUrl(providerId, env) {
+  const provider = PROVIDERS[providerId];
+  if (!provider) throw new Error('provider_not_supported');
+  if (providerId !== 'cloudflare') return provider.baseUrl;
+
+  const accountId = String(env.CLOUDFLARE_ACCOUNT_ID || '').trim();
+  if (!/^[a-f0-9]{32}$/i.test(accountId)) {
+    throw new Error('cloudflare_account_id_not_configured');
+  }
+  return provider.baseUrl + '/' + accountId + '/ai/v1';
+}
+
 async function probeModel(model, env) {
   if (!env.VAULT_ENCRYPTION_KEY) throw new Error('vault_encryption_key_not_configured');
   const provider = PROVIDERS[model.provider];
   if (!provider) throw new Error('provider_not_supported');
+  let baseUrl;
+  try { baseUrl = resolveProviderBaseUrl(model.provider, env); }
+  catch (error) { return { ok: false, latencyMs: 0, errorCode: String(error?.message || 'provider_configuration_invalid') }; }
   let apiKey;
   try { apiKey = await decryptApiKey(model.encryptedKey, env.VAULT_ENCRYPTION_KEY); }
   catch { throw new Error('vault_decryption_failed'); }
@@ -303,7 +321,7 @@ async function probeModel(model, env) {
   const timer = setTimeout(() => controller.abort(), TEST_TIMEOUT_MS);
   const started = Date.now();
   try {
-    const response = await fetch(`${provider.baseUrl}/chat/completions`, {
+    const response = await fetch(`${baseUrl}/chat/completions`, {
       method: 'POST',
       redirect: 'error',
       signal: controller.signal,
@@ -482,6 +500,10 @@ function isRetryableProviderFailure(errorCode) {
 
 async function completeWithModel(model, messages, env) {
   const provider = PROVIDERS[model.provider];
+  if (!provider) return { ok: false, errorCode: 'provider_not_supported' };
+  let baseUrl;
+  try { baseUrl = resolveProviderBaseUrl(model.provider, env); }
+  catch (error) { return { ok: false, errorCode: String(error?.message || 'provider_configuration_invalid') }; }
   let apiKey;
   try { apiKey = await decryptApiKey(model.encryptedKey, env.VAULT_ENCRYPTION_KEY); }
   catch { return { ok: false, errorCode: 'vault_decryption_failed' }; }
@@ -489,7 +511,7 @@ async function completeWithModel(model, messages, env) {
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), CHAT_TIMEOUT_MS);
   try {
-    const response = await fetch(`${provider.baseUrl}/chat/completions`, {
+    const response = await fetch(`${baseUrl}/chat/completions`, {
       method: 'POST',
       redirect: 'error',
       signal: controller.signal,
@@ -968,7 +990,7 @@ export default {
           : message === 'model_not_found' ? 404
             : message === 'content_type_must_be_json' ? 415
               : message.includes('limit_reached') || message.includes('rate_limited') ? 429
-                : message === 'free_model_unavailable' || message === 'ai_providers_unavailable' || message.startsWith('provider_http_') ? 503
+                : message === 'cloudflare_account_id_not_configured' || message === 'free_model_unavailable' || message === 'ai_providers_unavailable' || message.startsWith('provider_http_') ? 503
                   : message === 'patient_specific_dosing_not_supported' ? 422
                     : message === 'registry_write_conflict' ? 409
                       : message === 'model_limit_reached' || message === 'model_not_default' || message.includes('requires_successful_test') || message === 'paid_models_disabled' ? 409
@@ -987,7 +1009,7 @@ export default {
         'encrypted_key_iv_invalid', 'vault_decryption_failed', 'model_requires_successful_test_within_24h',
         'paid_models_disabled', 'paid_policy_invalid', 'crypto_unavailable', 'provider_response_too_large',
         'provider_invalid_json', 'provider_empty_response', 'provider_unexpected_response', 'provider_timeout',
-        'provider_network_error', 'provider_output_limit_reached', 'all_providers_rate_limited', 'paid_fallback_policy_invalid', 'premium_access_policy_invalid', 'billing_tier_invalid', 'access_tier_invalid', 'model_tier_update_invalid', 'registry_storage_not_configured', 'registry_read_failed', 'registry_write_failed',
+        'provider_network_error', 'provider_output_limit_reached', 'all_providers_rate_limited', 'paid_fallback_policy_invalid', 'premium_access_policy_invalid', 'billing_tier_invalid', 'access_tier_invalid', 'model_tier_update_invalid', 'cloudflare_account_id_not_configured', 'registry_storage_not_configured', 'registry_read_failed', 'registry_write_failed',
         'registry_write_conflict', 'registry_data_corrupt', 'chat_input_invalid', 'chat_history_invalid',
         'chat_message_invalid', 'chat_last_message_must_be_user', 'chat_consent_required', 'chat_consent_version_required', 'chat_consent_storage_unavailable', 'consent_user_invalid', 'patient_specific_dosing_not_supported',
         'free_model_unavailable', 'free_provider_rate_limited', 'chat_user_daily_limit_reached', 'chat_gateway_daily_limit_reached',
