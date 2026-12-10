@@ -14,7 +14,10 @@ The server derives cost tier. It never trusts a `costTier` value sent by the bro
 - Paid/unknown: every other provider/model combination.
 - `allowPaidModels` starts false.
 - Paid model testing, activation, and default selection are blocked until the owner explicitly enables paid access.
-- Paid models are not eligible for automatic fallback. If an owner manually sets a paid model as default after enabling paid access, it can be used as the manually selected primary; only free models can be tried after it fails.
+- Paid models are excluded from automatic fallback by default. The owner must explicitly enable paid models and separately enable paid fallbacks.
+- Paid fallback is considered only when the configured default remains active, has a successful connectivity test within the previous 24 hours, and is allowed by billing and access-tier policies.
+- A temporary cooldown skips the default for that request but does not revoke the owner's explicit paid-fallback opt-in. An eligible paid fallback may run instead.
+- If the default is inactive, its test has expired or failed, or its Premium access is locked, paid fallbacks are not selected.
 
 ## Fallback behavior
 

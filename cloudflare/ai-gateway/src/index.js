@@ -7,6 +7,7 @@ import {
   encryptApiKey,
   decryptApiKey,
   isFreeModel,
+  getModelCostTier,
   isModelAllowedByPolicy,
   isModelReadyForActivation,
   toPublicModel
@@ -126,6 +127,8 @@ function validateStoredRegistry(registry) {
   if (!registry || typeof registry !== 'object' || Array.isArray(registry)) throw new Error('registry_data_corrupt');
   if (registry.version !== 2 || !Number.isSafeInteger(registry.revision) || registry.revision < 0) throw new Error('registry_data_corrupt');
   if (typeof registry.allowPaidModels !== 'boolean') throw new Error('registry_data_corrupt');
+  if (registry.allowPaidFallbacks !== undefined && typeof registry.allowPaidFallbacks !== 'boolean') throw new Error('registry_data_corrupt');
+  if (registry.allowPremiumModels !== undefined && typeof registry.allowPremiumModels !== 'boolean') throw new Error('registry_data_corrupt');
   if (!(registry.defaultModelId === null || typeof registry.defaultModelId === 'string')) throw new Error('registry_data_corrupt');
   if (!Array.isArray(registry.models) || registry.models.length > 20) throw new Error('registry_data_corrupt');
   const ids = new Set();
@@ -137,6 +140,9 @@ function validateStoredRegistry(registry) {
     if (typeof model.label !== 'string' || !model.label.trim() || model.label.length > 60) throw new Error('registry_data_corrupt');
     if (typeof model.modelId !== 'string' || !/^[A-Za-z0-9._:/-]{1,120}$/.test(model.modelId)) throw new Error('registry_data_corrupt');
     if (typeof model.active !== 'boolean') throw new Error('registry_data_corrupt');
+    if (model.billingTier !== undefined && model.billingTier !== 'free' && model.billingTier !== 'paid') throw new Error('registry_data_corrupt');
+    if (model.accessTier !== undefined && model.accessTier !== 'free' && model.accessTier !== 'premium') throw new Error('registry_data_corrupt');
+    if (!(model.cooldownUntil === undefined || model.cooldownUntil === null || (typeof model.cooldownUntil === 'string' && Number.isFinite(Date.parse(model.cooldownUntil))))) throw new Error('registry_data_corrupt');
     if (model.encryptedKey?.algorithm !== 'AES-256-GCM' || typeof model.encryptedKey.iv !== 'string' || typeof model.encryptedKey.ciphertext !== 'string') throw new Error('registry_data_corrupt');
     if (!(model.lastTest === null || (model.lastTest && typeof model.lastTest === 'object' && typeof model.lastTest.ok === 'boolean' && typeof model.lastTest.checkedAt === 'string' && Number.isFinite(Date.parse(model.lastTest.checkedAt))))) throw new Error('registry_data_corrupt');
     if (typeof model.createdAt !== 'string' || !Number.isFinite(Date.parse(model.createdAt)) || typeof model.updatedAt !== 'string' || !Number.isFinite(Date.parse(model.updatedAt))) throw new Error('registry_data_corrupt');
@@ -212,10 +218,12 @@ function publicList(registry) {
     models: registry.models.map((model) => toPublicModel(model, registry.defaultModelId, registry)).filter(Boolean),
     defaultModelId: registry.defaultModelId,
     allowPaidModels: registry.allowPaidModels === true,
+    allowPaidFallbacks: registry.allowPaidFallbacks === true,
+    allowPremiumModels: registry.allowPremiumModels === true,
     policy: {
       defaultCostTier: 'free',
       paidModelsRequireManualEnable: true,
-      paidModelsUsedAsAutomaticFallback: false
+      paidModelsUsedAsAutomaticFallback: registry.allowPaidModels === true && registry.allowPaidFallbacks === true
     },
     providers: Object.entries(PROVIDERS).map(([id, provider]) => ({ id, label: provider.label }))
   };
@@ -242,6 +250,47 @@ async function authorizeOwner(request, env) {
   return userId;
 }
 
+function extractAssistantText(message) {
+  const content = message?.content;
+  if (typeof content === 'string') return content;
+  if (Array.isArray(content)) {
+    return content.map((part) => {
+      if (typeof part === 'string') return part;
+      if (part && typeof part === 'object' && typeof part.text === 'string') return part.text;
+      return '';
+    }).filter(Boolean).join('');
+  }
+  if (content && typeof content === 'object' && typeof content.text === 'string') return content.text;
+  return '';
+}
+
+function logProviderTransportFailure(stage, model, error) {
+  const provider = PROVIDERS[model.provider];
+  console.error('[rxora-ai-gateway] provider transport failure', {
+    stage,
+    provider: model.provider,
+    providerHost: provider ? new URL(provider.baseUrl).host : 'unknown',
+    errorName: String(error?.name || 'Error').slice(0, 40),
+    causeCode: String(error?.cause?.code || '').slice(0, 64)
+  });
+}
+
+function buildProviderRequestBody(model, messages, maxOutputTokens, temperature) {
+  const body = { model: model.modelId, messages, stream: false };
+  if (model.provider === 'groq') {
+    body.max_completion_tokens = maxOutputTokens;
+    if (/^openai\/gpt-oss-(?:20b|120b|safeguard-20b)$/.test(model.modelId)) body.include_reasoning = false;
+  } else {
+    body.max_tokens = maxOutputTokens;
+    if (model.provider === 'openrouter') body.reasoning = { effort: 'minimal', exclude: true };
+  }
+  // GPT-OSS reasoning models use their own decoding defaults; omit temperature.
+  if (temperature !== undefined && !(model.provider === 'groq' && /^openai\/gpt-oss-/.test(model.modelId))) {
+    body.temperature = temperature;
+  }
+  return body;
+}
+
 async function probeModel(model, env) {
   if (!env.VAULT_ENCRYPTION_KEY) throw new Error('vault_encryption_key_not_configured');
   const provider = PROVIDERS[model.provider];
@@ -264,12 +313,11 @@ async function probeModel(model, env) {
         'Accept': 'application/json',
         ...(model.provider === 'openrouter' ? { 'HTTP-Referer': env.APP_ORIGIN, 'X-Title': 'RxORA AI connectivity test' } : {})
       },
-      body: JSON.stringify({
-        model: model.modelId,
-        messages: [{ role: 'user', content: 'Reply with exactly: RXORA_OK' }],
-        max_tokens: 16,
-        stream: false
-      })
+      body: JSON.stringify(buildProviderRequestBody(
+        model,
+        [{ role: 'user', content: 'Reply with exactly: RXORA_OK' }],
+        256
+      ))
     });
     const latencyMs = Date.now() - started;
     if (!response.ok) return { ok: false, latencyMs, errorCode: `provider_http_${response.status}` };
@@ -278,15 +326,24 @@ async function probeModel(model, env) {
     catch (error) {
       return { ok: false, latencyMs, errorCode: error?.message === 'provider_response_too_large' ? 'provider_response_too_large' : 'provider_invalid_json' };
     }
-    const answer = payload?.choices?.[0]?.message?.content;
-    if (typeof answer !== 'string' || answer.trim().length === 0) return { ok: false, latencyMs, errorCode: 'provider_empty_response' };
+    const choice = payload?.choices?.[0];
+    const answer = extractAssistantText(choice?.message).trim();
+    if (!answer) {
+      return {
+        ok: false,
+        latencyMs,
+        errorCode: choice?.finish_reason === 'length' ? 'provider_output_limit_reached' : 'provider_empty_response'
+      };
+    }
     if (!answer.includes('RXORA_OK')) return { ok: false, latencyMs, errorCode: 'provider_unexpected_response' };
     return { ok: true, latencyMs, errorCode: null };
   } catch (error) {
+    const timedOut = error?.name === 'AbortError' || error?.name === 'TimeoutError';
+    if (!timedOut) logProviderTransportFailure('model_probe', model, error);
     return {
       ok: false,
       latencyMs: Date.now() - started,
-      errorCode: error?.name === 'AbortError' || error?.name === 'TimeoutError' ? 'provider_timeout' : 'provider_network_error'
+      errorCode: timedOut ? 'provider_timeout' : 'provider_network_error'
     };
   } finally {
     clearTimeout(timer);
@@ -325,24 +382,100 @@ function validateChatMessages(input) {
 }
 
 function selectChatCandidates(registry) {
+  const now = Date.now();
   const ready = registry.models.filter((model) =>
     model.active === true &&
     isModelReadyForActivation(model) &&
-    isModelAllowedByPolicy(model, registry)
+    isModelAllowedByPolicy(model, registry) &&
+    (model.accessTier !== 'premium' || registry.allowPremiumModels === true) &&
+    (!model.cooldownUntil || Date.parse(model.cooldownUntil) <= now)
   );
-  const candidates = [];
-  const defaultModel = ready.find((model) => model.id === registry.defaultModelId);
-  if (defaultModel) candidates.push(defaultModel);
-  for (const model of ready) {
-    if (model.id === defaultModel?.id) continue;
-    // Automatic fallback is always free, even when the owner has manually enabled paid models.
-    if (isFreeModel(model.provider, model.modelId)) candidates.push(model);
+  const configuredDefault = registry.models.find((model) => model.id === registry.defaultModelId) || null;
+  const defaultModel = ready.find((model) => model.id === registry.defaultModelId) || null;
+  // A cooldown temporarily skips the primary; it does not revoke the owner's
+  // explicit paid-fallback opt-in. All other primary eligibility rules still apply.
+  const defaultCanAuthorizePaidFallback = Boolean(
+    configuredDefault &&
+    configuredDefault.active === true &&
+    isModelReadyForActivation(configuredDefault) &&
+    isModelAllowedByPolicy(configuredDefault, registry) &&
+    (configuredDefault.accessTier !== 'premium' || registry.allowPremiumModels === true)
+  );
+  const mayUsePaidFallbacks = Boolean(
+    defaultCanAuthorizePaidFallback &&
+    registry.allowPaidModels === true &&
+    registry.allowPaidFallbacks === true
+  );
+  const fallbacks = ready.filter((model) => {
+    if (model.id === defaultModel?.id) return false;
+    return getModelCostTier(model) === 'free' || mayUsePaidFallbacks;
+  });
+  const seenProviders = new Set(configuredDefault ? [configuredDefault.provider] : []);
+  const firstModelPerProvider = [];
+  const additionalSameProviderModels = [];
+  for (const model of fallbacks) {
+    if (seenProviders.has(model.provider)) additionalSameProviderModels.push(model);
+    else {
+      seenProviders.add(model.provider);
+      firstModelPerProvider.push(model);
+    }
   }
-  return candidates;
+  // Try one model per distinct provider before another model on a provider
+  // whose organization-level quota may already be exhausted.
+  return [...(defaultModel ? [defaultModel] : []), ...firstModelPerProvider, ...additionalSameProviderModels];
+}
+
+function parseProviderDurationMs(value, now = Date.now()) {
+  const raw = String(value || '').trim();
+  if (!raw) return null;
+  if (/^\d+(?:\.\d+)?$/.test(raw)) return Number(raw) * 1000;
+  const dateValue = Date.parse(raw);
+  if (Number.isFinite(dateValue) && dateValue > now) return dateValue - now;
+  const tokenPattern = /(\d+(?:\.\d+)?)(ms|d|h|m|s)/g;
+  let match;
+  let total = 0;
+  let consumed = '';
+  while ((match = tokenPattern.exec(raw)) !== null) {
+    consumed += match[0];
+    const amount = Number(match[1]);
+    const unit = match[2];
+    total += amount * (unit === 'd' ? 86_400_000 : unit === 'h' ? 3_600_000 : unit === 'm' ? 60_000 : unit === 's' ? 1000 : 1);
+  }
+  if (consumed && consumed.length === raw.replace(/[ ,]/g, '').length) return total;
+  return null;
+}
+
+function getProviderCooldownUntil(response, now = Date.now()) {
+  if (response.status !== 429) return null;
+  const remainingRequests = response.headers.get('x-ratelimit-remaining-requests');
+  const remainingTokens = response.headers.get('x-ratelimit-remaining-tokens');
+  let duration = null;
+  if (remainingRequests === '0') duration = parseProviderDurationMs(response.headers.get('x-ratelimit-reset-requests'), now);
+  if (!duration && remainingTokens === '0') duration = parseProviderDurationMs(response.headers.get('x-ratelimit-reset-tokens'), now);
+  if (!duration) duration = parseProviderDurationMs(response.headers.get('retry-after'), now);
+  if (!duration) duration = 60_000;
+  duration = Math.max(1000, Math.min(duration, 24 * 60 * 60 * 1000));
+  return new Date(now + duration).toISOString();
+}
+
+function logProviderRateLimit(stage, model, response, cooldownUntil) {
+  const provider = PROVIDERS[model.provider];
+  console.warn('[rxora-ai-gateway] provider rate limited', {
+    stage,
+    provider: model.provider,
+    providerHost: provider ? new URL(provider.baseUrl).host : 'unknown',
+    status: response.status,
+    remainingRequests: response.headers.get('x-ratelimit-remaining-requests'),
+    remainingTokens: response.headers.get('x-ratelimit-remaining-tokens'),
+    resetRequests: response.headers.get('x-ratelimit-reset-requests'),
+    resetTokens: response.headers.get('x-ratelimit-reset-tokens'),
+    retryAfter: response.headers.get('retry-after'),
+    cooldownUntil
+  });
 }
 
 function isRetryableProviderFailure(errorCode) {
-  if (['provider_timeout', 'provider_network_error', 'provider_invalid_json', 'provider_empty_response', 'provider_unexpected_response', 'provider_response_too_large'].includes(errorCode)) return true;
+  if (['provider_timeout', 'provider_network_error', 'provider_invalid_json', 'provider_empty_response', 'provider_unexpected_response', 'provider_response_too_large', 'provider_output_limit_reached'].includes(errorCode)) return true;
   const status = Number(String(errorCode || '').replace('provider_http_', ''));
   return status === 408 || status === 425 || status === 429 || (status >= 500 && status <= 599);
 }
@@ -366,27 +499,94 @@ async function completeWithModel(model, messages, env) {
         'Accept': 'application/json',
         ...(model.provider === 'openrouter' ? { 'HTTP-Referer': env.APP_ORIGIN, 'X-Title': 'RxORA AI educational assistant' } : {})
       },
-      body: JSON.stringify({
-        model: model.modelId,
-        messages: [{ role: 'system', content: EDUCATIONAL_SYSTEM_PROMPT }, ...messages],
-        max_tokens: 900,
-        temperature: 0.2,
-        stream: false
-      })
+      body: JSON.stringify(buildProviderRequestBody(
+        model,
+        [{ role: 'system', content: EDUCATIONAL_SYSTEM_PROMPT }, ...messages],
+        1200,
+        0.2
+      ))
     });
-    if (!response.ok) return { ok: false, errorCode: `provider_http_${response.status}` };
+    if (!response.ok) {
+      const cooldownUntil = getProviderCooldownUntil(response);
+      if (cooldownUntil) logProviderRateLimit('chat_completion', model, response, cooldownUntil);
+      return { ok: false, errorCode: `provider_http_${response.status}`, cooldownUntil };
+    }
     const payload = await readJsonLimited(response);
-    const reply = payload?.choices?.[0]?.message?.content;
-    if (typeof reply !== 'string' || !reply.trim()) return { ok: false, errorCode: 'provider_empty_response' };
+    const choice = payload?.choices?.[0];
+    const reply = extractAssistantText(choice?.message).trim();
+    if (!reply) {
+      return {
+        ok: false,
+        errorCode: choice?.finish_reason === 'length' ? 'provider_output_limit_reached' : 'provider_empty_response'
+      };
+    }
     return {
       ok: true,
-      reply: reply.trim().slice(0, 12_000),
+      reply: reply.slice(0, 12_000),
       resolvedModelId: typeof payload.model === 'string' ? payload.model.slice(0, 160) : model.modelId
     };
   } catch (error) {
-    return { ok: false, errorCode: error?.name === 'AbortError' || error?.name === 'TimeoutError' ? 'provider_timeout' : 'provider_network_error' };
+    const timedOut = error?.name === 'AbortError' || error?.name === 'TimeoutError';
+    if (!timedOut) logProviderTransportFailure('chat_completion', model, error);
+    return { ok: false, errorCode: timedOut ? 'provider_timeout' : 'provider_network_error' };
   } finally {
     clearTimeout(timer);
+  }
+}
+
+async function persistModelCooldown(env, modelId, cooldownUntil) {
+  for (let attempt = 0; attempt < 3; attempt += 1) {
+    const latest = await loadRegistry(env);
+    const model = latest.models.find((item) => item.id === modelId);
+    if (!model) return;
+    if (model.cooldownUntil && Date.parse(model.cooldownUntil) >= Date.parse(cooldownUntil)) return;
+    model.cooldownUntil = cooldownUntil;
+    try {
+      await saveRegistry(env, latest);
+      return;
+    } catch (error) {
+      if (error?.message !== 'registry_write_conflict' || attempt === 2) throw error;
+    }
+  }
+}
+
+async function persistProviderCooldown(env, providerId, cooldownUntil) {
+  for (let attempt = 0; attempt < 3; attempt += 1) {
+    const latest = await loadRegistry(env);
+    let changed = false;
+    for (const item of latest.models) {
+      if (item.provider !== providerId) continue;
+      if (!item.cooldownUntil || Date.parse(item.cooldownUntil) < Date.parse(cooldownUntil)) {
+        item.cooldownUntil = cooldownUntil;
+        changed = true;
+      }
+    }
+    if (!changed) return;
+    try {
+      await saveRegistry(env, latest);
+      return;
+    } catch (error) {
+      if (error?.message !== 'registry_write_conflict' || attempt === 2) throw error;
+    }
+  }
+}
+
+async function persistCooldownsBestEffort(env, model, cooldownUntil) {
+  const operations = [
+    ['model', () => persistModelCooldown(env, model.id, cooldownUntil)],
+    ['provider', () => persistProviderCooldown(env, model.provider, cooldownUntil)]
+  ];
+  for (const [scope, persist] of operations) {
+    try {
+      await persist();
+    } catch {
+      // Cooldown persistence is advisory: never block an in-memory provider failover.
+      // Log only a fixed message and validated provider/scope; never log exception details.
+      console.warn('[rxora-ai-gateway] cooldown persistence failed', {
+        scope,
+        provider: model.provider
+      });
+    }
   }
 }
 
@@ -404,8 +604,11 @@ async function handleChatRoute(request, env, cors) {
 
   let lastError = 'ai_provider_unavailable';
   let consentRecorded = false;
-  for (let index = 0; index < candidates.length; index += 1) {
-    if (index > 0) {
+  let attempts = 0;
+  const exhaustedProviders = new Set();
+  for (const model of candidates) {
+    if (exhaustedProviders.has(model.provider) || attempts >= MAX_CHAT_ATTEMPTS) continue;
+    if (attempts > 0) {
       const fallbackQuota = await consumeQuota(env, { type: 'provider' });
       if (!fallbackQuota.allowed) throw new Error(fallbackQuota.code || 'chat_gateway_daily_limit_reached');
     }
@@ -414,7 +617,7 @@ async function handleChatRoute(request, env, cors) {
       await recordChatConsent(env, userId);
       consentRecorded = true;
     }
-    const model = candidates[index];
+    attempts += 1;
     const result = await completeWithModel(model, messages, env);
     if (result.ok) {
       return jsonResponse(200, {
@@ -422,16 +625,24 @@ async function handleChatRoute(request, env, cors) {
         provider: model.provider,
         modelId: model.modelId,
         resolvedModelId: result.resolvedModelId,
-        costTier: isFreeModel(model.provider, model.modelId) ? 'free' : 'paid',
-        fallbackUsed: index > 0,
-        attempts: index + 1,
+        costTier: getModelCostTier(model),
+        accessTier: model.accessTier === 'premium' ? 'premium' : 'free',
+        fallbackUsed: registry.defaultModelId
+          ? model.id !== registry.defaultModelId
+          : attempts > 1,
+        attempts,
         disclaimer: 'Educational information only; not diagnosis, prescribing, or a clinical safety clearance.'
       }, cors);
     }
     lastError = result.errorCode || 'ai_provider_unavailable';
+    if (result.cooldownUntil) {
+      // Exclude this provider for the current request even if registry storage is unavailable.
+      exhaustedProviders.add(model.provider);
+      await persistCooldownsBestEffort(env, model, result.cooldownUntil);
+    }
     if (!isRetryableProviderFailure(lastError)) break;
   }
-  throw new Error(lastError === 'provider_http_429' ? 'free_provider_rate_limited' : 'ai_providers_unavailable');
+  throw new Error(lastError === 'provider_http_429' ? 'all_providers_rate_limited' : 'ai_providers_unavailable');
 }
 
 async function handleChatConsentRevoke(request, env, cors) {
@@ -451,14 +662,49 @@ async function handleOwnerRoute(path, request, env) {
     if (typeof body.enabled !== 'boolean') throw new Error('paid_policy_invalid');
     registry.allowPaidModels = body.enabled;
     if (!body.enabled) {
+      registry.allowPaidFallbacks = false;
       for (const model of registry.models) {
-        if (!isFreeModel(model.provider, model.modelId)) model.active = false;
+        if (getModelCostTier(model) !== 'free') model.active = false;
       }
       const currentDefault = registry.models.find((model) => model.id === registry.defaultModelId);
-      if (currentDefault && !isFreeModel(currentDefault.provider, currentDefault.modelId)) registry.defaultModelId = null;
+      if (currentDefault && getModelCostTier(currentDefault) !== 'free') registry.defaultModelId = null;
     }
     await saveRegistry(env, registry);
     return jsonResponse(200, { saved: true, ...publicList(registry) });
+  }
+
+  if (path === '/owner/policy/paid-fallbacks') {
+    if (typeof body.enabled !== 'boolean') throw new Error('paid_fallback_policy_invalid');
+    if (body.enabled && registry.allowPaidModels !== true) throw new Error('paid_models_disabled');
+    registry.allowPaidFallbacks = body.enabled;
+    await saveRegistry(env, registry);
+    return jsonResponse(200, { saved: true, ...publicList(registry) });
+  }
+
+  if (path === '/owner/policy/premium-access') {
+    if (typeof body.enabled !== 'boolean') throw new Error('premium_access_policy_invalid');
+    registry.allowPremiumModels = body.enabled;
+    await saveRegistry(env, registry);
+    return jsonResponse(200, { saved: true, ...publicList(registry) });
+  }
+
+  if (path === '/owner/models/tiers') {
+    const model = findModel(registry, String(body.id || ''));
+    if (body.billingTier !== undefined) {
+      if (body.billingTier !== 'free' && body.billingTier !== 'paid') throw new Error('billing_tier_invalid');
+      model.billingTier = body.billingTier;
+    }
+    if (body.accessTier !== undefined) {
+      if (body.accessTier !== 'free' && body.accessTier !== 'premium') throw new Error('access_tier_invalid');
+      model.accessTier = body.accessTier;
+    }
+    if (body.billingTier === undefined && body.accessTier === undefined) throw new Error('model_tier_update_invalid');
+    if (getModelCostTier(model) !== 'free' && registry.allowPaidModels !== true) {
+      model.active = false;
+      if (registry.defaultModelId === model.id) registry.defaultModelId = null;
+    }
+    await saveRegistry(env, registry);
+    return jsonResponse(200, { saved: true, model: toPublicModel(model, registry.defaultModelId, registry), ...publicList(registry) });
   }
 
   if (path === '/owner/models/save') {
@@ -466,18 +712,32 @@ async function handleOwnerRoute(path, request, env) {
     const model = body.id ? registry.models.find((item) => item.id === body.id) : null;
     if (body.id && !model) throw new Error('model_not_found');
     if (!model && registry.models.length >= 20) throw new Error('model_limit_reached');
+    const providerChanged = Boolean(model && model.provider !== normalized.provider);
+    // An encrypted credential belongs to its original provider. Never carry it
+    // across provider changes: require a fresh key for the new provider.
+    if (providerChanged && !normalized.apiKey) throw new Error('api_key_required');
     const encryptedKey = normalized.apiKey
       ? await encryptApiKey(normalized.apiKey, env.VAULT_ENCRYPTION_KEY)
       : model?.encryptedKey;
     if (!encryptedKey) throw new Error('api_key_required');
+    const billingTier = body.billingTier === undefined && model &&
+      model.provider === normalized.provider && model.modelId === normalized.modelId
+      ? getModelCostTier(model)
+      : normalized.billingTier;
+    const accessTier = body.accessTier === undefined && model
+      ? (model.accessTier === 'premium' ? 'premium' : 'free')
+      : normalized.accessTier;
     const now = new Date().toISOString();
     const saved = {
       id: model?.id || crypto.randomUUID(),
       provider: normalized.provider,
       label: normalized.label,
       modelId: normalized.modelId,
+      billingTier,
+      accessTier,
       encryptedKey,
       active: false,
+      cooldownUntil: null,
       createdAt: model?.createdAt || now,
       updatedAt: now,
       lastTest: null
@@ -500,6 +760,8 @@ async function handleOwnerRoute(path, request, env) {
     if (!result.ok) {
       model.active = false;
       if (registry.defaultModelId === model.id) registry.defaultModelId = null;
+    } else {
+      model.cooldownUntil = null;
     }
     await saveRegistry(env, registry);
     return jsonResponse(200, {
@@ -577,6 +839,8 @@ export class AIRegistry {
           updatedAt: new Date().toISOString(),
           defaultModelId: typeof incoming.defaultModelId === 'string' ? incoming.defaultModelId : null,
           allowPaidModels: incoming.allowPaidModels === true,
+          allowPaidFallbacks: incoming.allowPaidFallbacks === true,
+          allowPremiumModels: incoming.allowPremiumModels === true,
           models: incoming.models
         };
         this.ctx.storage.kv.put('registry', next);
@@ -700,6 +964,7 @@ export default {
       ]);
       const status = message === 'owner_access_denied' || message === 'origin_not_allowed' ? 403
         : authErrors.has(message) ? 401
+          : message === 'all_providers_rate_limited' ? 429
           : message === 'model_not_found' ? 404
             : message === 'content_type_must_be_json' ? 415
               : message.includes('limit_reached') || message.includes('rate_limited') ? 429
@@ -722,7 +987,7 @@ export default {
         'encrypted_key_iv_invalid', 'vault_decryption_failed', 'model_requires_successful_test_within_24h',
         'paid_models_disabled', 'paid_policy_invalid', 'crypto_unavailable', 'provider_response_too_large',
         'provider_invalid_json', 'provider_empty_response', 'provider_unexpected_response', 'provider_timeout',
-        'provider_network_error', 'registry_storage_not_configured', 'registry_read_failed', 'registry_write_failed',
+        'provider_network_error', 'provider_output_limit_reached', 'all_providers_rate_limited', 'paid_fallback_policy_invalid', 'premium_access_policy_invalid', 'billing_tier_invalid', 'access_tier_invalid', 'model_tier_update_invalid', 'registry_storage_not_configured', 'registry_read_failed', 'registry_write_failed',
         'registry_write_conflict', 'registry_data_corrupt', 'chat_input_invalid', 'chat_history_invalid',
         'chat_message_invalid', 'chat_last_message_must_be_user', 'chat_consent_required', 'chat_consent_version_required', 'chat_consent_storage_unavailable', 'consent_user_invalid', 'patient_specific_dosing_not_supported',
         'free_model_unavailable', 'free_provider_rate_limited', 'chat_user_daily_limit_reached', 'chat_gateway_daily_limit_reached',
