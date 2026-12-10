@@ -75,3 +75,9 @@ export {
   IQ_PRODUCT_VERIFICATION_STAGING_VERSION,
   createIqProductVerificationStagingBatch
 } from './iq-product-verification-staging.js';
+
+export {
+  IQ_PRODUCT_VERIFICATION_REVIEW_VERSION,
+  IQ_PRODUCT_VERIFICATION_REVIEW_DECISION,
+  createIqProductVerificationReviewPacket
+} from './iq-product-verification-review.js';
