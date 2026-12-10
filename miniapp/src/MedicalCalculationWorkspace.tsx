@@ -267,7 +267,7 @@ function SelectField({ label, value, onChange, children }: {
   </div>;
 }
 
-function ResultTile({ label, value, unit, featured = false }: { label: string; value: string; unit?: string; featured?: boolean }) {
+function ResultTile({ label, value, unit, featured = false }: { label?: string; value: string; unit?: string; featured?: boolean }) {
   return <div className={`result-tile ${featured ? 'highlight' : ''}`}><small>{label}</small><strong>{value} {unit && <i>{unit}</i>}</strong></div>;
 }
 

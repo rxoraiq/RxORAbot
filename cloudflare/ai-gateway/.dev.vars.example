@@ -1,0 +1,6 @@
+# Local-only example. Copy to .dev.vars only for local Worker testing.
+# Never commit real values. .dev.vars is excluded by the repository .gitignore.
+# Telegram numeric bot ID is public configuration, not a token.
+TELEGRAM_BOT_ID=
+OWNER_TELEGRAM_IDS=
+VAULT_ENCRYPTION_KEY=

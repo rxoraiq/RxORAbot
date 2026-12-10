@@ -1,0 +1,62 @@
+name: Deploy RxORA AI Gateway
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: rxora-ai-gateway-deploy
+  cancel-in-progress: false
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: cloudflare/ai-gateway
+    steps:
+      - name: Checkout reviewed source
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Install pinned Wrangler
+        run: npm install --no-audit --no-fund
+
+      - name: Validate non-secret Worker configuration
+        run: |
+          node --input-type=module <<'NODE'
+          import fs from 'node:fs';
+          const config = JSON.parse(fs.readFileSync('wrangler.jsonc', 'utf8'));
+          const botId = String(config.vars?.TELEGRAM_BOT_ID || '');
+          const origin = String(config.vars?.APP_ORIGIN || '');
+          const binding = config.durable_objects?.bindings?.find((item) => item.name === 'AI_REGISTRY' && item.class_name === 'AIRegistry');
+          const migration = config.migrations?.find((item) => Array.isArray(item.new_sqlite_classes) && item.new_sqlite_classes.includes('AIRegistry'));
+          const requiredSecrets = new Set(config.secrets?.required || []);
+          for (const name of ['OWNER_TELEGRAM_IDS', 'VAULT_ENCRYPTION_KEY']) {
+            if (!requiredSecrets.has(name)) throw new Error(`Missing required Worker secret declaration: ${name}`);
+          }
+          if (!/^\d{5,20}$/.test(botId)) throw new Error('Set numeric TELEGRAM_BOT_ID in wrangler.jsonc; do not use the Bot API token.');
+          if (!/^https:\/\//.test(origin)) throw new Error('APP_ORIGIN must be the exact HTTPS Mini App origin.');
+          if (!binding || !migration) throw new Error('AI_REGISTRY SQLite Durable Object binding and v1 migration are required.');
+          NODE
+
+      - name: Run gateway security and routing tests
+        run: npm test
+
+      - name: Validate Worker bundle without deploying
+        run: npx wrangler deploy --dry-run
+
+      - name: Deploy Worker and apply the SQLite Durable Object migration
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+        run: |
+          test -n "$CLOUDFLARE_API_TOKEN"
+          test -n "$CLOUDFLARE_ACCOUNT_ID"
+          npx wrangler deploy

@@ -81,3 +81,7 @@ The local source coverage builder scans every page of the five uploaded PDFs and
 ## Phase 3.10.1 — central five-source alignment
 
 Coverage now uses the canonical source IDs and SHA-256 fingerprints from the central rxoraiq/RxORA-Medical-Sources phase-3.10.1 release. Legacy WHO and BNF identifiers remain accepted. BNF 85 provenance remains quarantined, and the BNFC 2022–2023 source is indexed as paediatric reference metadata only. Expected coverage is 4,352 pages across five PDFs; this remains a review inventory, not a clinical catalogue.
+
+## Phase 3.11.1 — local pinned central-source release
+
+The private central repository remains the authoring source of truth. A local build step reads its authenticated Git checkout and generates tgcloud/lib/medical-knowledge/central-source-release.js with the pinned manifest, intentionally empty catalog and five metadata-only source records. The bot validates this static bundle locally and does not request GitHub during a user interaction. No PDFs, extracted text, monographs, doses or clinical facts are bundled. Clinical activation and catalogue import remain disabled. Run node scripts/build-central-source-release.mjs <central-repository-path> to regenerate the bundle, then run bash scripts/validate-phase-3.11-termux.sh. See docs/PHASE3.11-CENTRAL-SOURCE-SYNC.md.

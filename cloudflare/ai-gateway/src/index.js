@@ -1,0 +1,735 @@
+import {
+  PROVIDERS,
+  validateTelegramInitData,
+  TELEGRAM_PRODUCTION_ED25519_PUBLIC_KEY,
+  parseOwnerIds,
+  validateModelInput,
+  encryptApiKey,
+  decryptApiKey,
+  isFreeModel,
+  isModelAllowedByPolicy,
+  isModelReadyForActivation,
+  toPublicModel
+} from './core.js';
+
+const MAX_BODY_BYTES = 24 * 1024;
+const MAX_PROVIDER_RESPONSE_BYTES = 96 * 1024;
+const TEST_TIMEOUT_MS = 20_000;
+const CHAT_TIMEOUT_MS = 25_000;
+const MAX_CHAT_ATTEMPTS = 3;
+const CHAT_USER_DAILY_LIMIT = 5;
+const CHAT_GATEWAY_DAILY_LIMIT = 40;
+const CHAT_GATEWAY_PER_MINUTE_LIMIT = 12;
+export const CHAT_PRIVACY_POLICY_VERSION = '2026-12-10-v1';
+const encoder = new TextEncoder();
+const decoder = new TextDecoder();
+
+const DEFAULT_REGISTRY = () => ({
+  version: 2,
+  revision: 0,
+  updatedAt: null,
+  defaultModelId: null,
+  allowPaidModels: false,
+  models: []
+});
+
+const EDUCATIONAL_SYSTEM_PROMPT = [
+  'You are RxORA AI, a general educational medication-information assistant.',
+  'Answer in the language used by the user. Be clear, careful, and concise.',
+  'You do not have access to RxORA medical reference PDFs, a verified drug database, a patient record, or live clinical guidelines in this chat.',
+  'Never invent citations, guideline quotations, registration status, interaction findings, prices, or claims that you checked a source.',
+  'You may explain general medical and medication concepts for education. Do not diagnose a person, prescribe or select treatment, recommend starting/stopping/changing a medicine, or provide individualized doses, dose calculations, dose adjustments, or infusion instructions.',
+  'For requests involving a personal dose, patient-specific treatment, contraindications or interactions, explain that the information cannot be safely determined in this chat and direct the user to a licensed clinician or pharmacist with the complete medication and patient context.',
+  'For possible emergencies or severe symptoms, advise seeking local emergency medical care immediately; do not attempt remote triage.',
+  'Distinguish established general facts from uncertainty. Ask for clarification when the question is ambiguous, but do not ask for patient identifiers.',
+  'Do not request or repeat full names, phone numbers, addresses, national IDs, medical record numbers, photographs of prescriptions, or other identifying patient information.',
+  'End medical answers with a brief reminder that this is educational information, not diagnosis or prescribing.'
+].join(' ');
+
+function jsonResponse(status, payload, cors = {}) {
+  return new Response(JSON.stringify(payload), {
+    status,
+    headers: {
+      'Content-Type': 'application/json; charset=utf-8',
+      'Cache-Control': 'no-store, max-age=0',
+      'Pragma': 'no-cache',
+      'X-Content-Type-Options': 'nosniff',
+      'Referrer-Policy': 'no-referrer',
+      ...cors
+    }
+  });
+}
+
+function corsFor(request, env) {
+  const origin = request.headers.get('Origin');
+  const allowed = String(env.APP_ORIGIN || '').trim().replace(/\/$/, '');
+  if (!origin || !allowed || origin.replace(/\/$/, '') !== allowed) return null;
+  return {
+    'Access-Control-Allow-Origin': allowed,
+    'Access-Control-Allow-Methods': 'GET, POST, OPTIONS',
+    'Access-Control-Allow-Headers': 'Content-Type, X-Telegram-Init-Data',
+    'Access-Control-Max-Age': '600',
+    'Vary': 'Origin'
+  };
+}
+
+async function readJsonBody(request) {
+  const contentType = request.headers.get('Content-Type') || '';
+  if (!contentType.toLowerCase().includes('application/json')) throw new Error('content_type_must_be_json');
+  const declaredLength = Number(request.headers.get('Content-Length') || 0);
+  if (Number.isFinite(declaredLength) && declaredLength > MAX_BODY_BYTES) throw new Error('request_body_too_large');
+
+  const reader = request.body?.getReader();
+  if (!reader) return {};
+  const chunks = [];
+  let total = 0;
+  while (true) {
+    const { value, done } = await reader.read();
+    if (done) break;
+    total += value.byteLength;
+    if (total > MAX_BODY_BYTES) {
+      await reader.cancel();
+      throw new Error('request_body_too_large');
+    }
+    chunks.push(value);
+  }
+  const merged = new Uint8Array(total);
+  let offset = 0;
+  for (const chunk of chunks) { merged.set(chunk, offset); offset += chunk.byteLength; }
+  try { return JSON.parse(decoder.decode(merged) || '{}'); }
+  catch { throw new Error('request_json_invalid'); }
+}
+
+async function readJsonLimited(response, maxBytes = MAX_PROVIDER_RESPONSE_BYTES) {
+  const reader = response.body?.getReader();
+  if (!reader) throw new Error('provider_invalid_json');
+  const chunks = [];
+  let total = 0;
+  while (true) {
+    const { value, done } = await reader.read();
+    if (done) break;
+    total += value.byteLength;
+    if (total > maxBytes) {
+      await reader.cancel();
+      throw new Error('provider_response_too_large');
+    }
+    chunks.push(value);
+  }
+  const merged = new Uint8Array(total);
+  let offset = 0;
+  for (const chunk of chunks) { merged.set(chunk, offset); offset += chunk.byteLength; }
+  try { return JSON.parse(decoder.decode(merged)); }
+  catch { throw new Error('provider_invalid_json'); }
+}
+
+function validateStoredRegistry(registry) {
+  if (!registry || typeof registry !== 'object' || Array.isArray(registry)) throw new Error('registry_data_corrupt');
+  if (registry.version !== 2 || !Number.isSafeInteger(registry.revision) || registry.revision < 0) throw new Error('registry_data_corrupt');
+  if (typeof registry.allowPaidModels !== 'boolean') throw new Error('registry_data_corrupt');
+  if (!(registry.defaultModelId === null || typeof registry.defaultModelId === 'string')) throw new Error('registry_data_corrupt');
+  if (!Array.isArray(registry.models) || registry.models.length > 20) throw new Error('registry_data_corrupt');
+  const ids = new Set();
+  for (const model of registry.models) {
+    if (!model || typeof model !== 'object' || Array.isArray(model)) throw new Error('registry_data_corrupt');
+    if (typeof model.id !== 'string' || !model.id || model.id.length > 100 || ids.has(model.id)) throw new Error('registry_data_corrupt');
+    ids.add(model.id);
+    if (!Object.hasOwn(PROVIDERS, model.provider)) throw new Error('registry_data_corrupt');
+    if (typeof model.label !== 'string' || !model.label.trim() || model.label.length > 60) throw new Error('registry_data_corrupt');
+    if (typeof model.modelId !== 'string' || !/^[A-Za-z0-9._:/-]{1,120}$/.test(model.modelId)) throw new Error('registry_data_corrupt');
+    if (typeof model.active !== 'boolean') throw new Error('registry_data_corrupt');
+    if (model.encryptedKey?.algorithm !== 'AES-256-GCM' || typeof model.encryptedKey.iv !== 'string' || typeof model.encryptedKey.ciphertext !== 'string') throw new Error('registry_data_corrupt');
+    if (!(model.lastTest === null || (model.lastTest && typeof model.lastTest === 'object' && typeof model.lastTest.ok === 'boolean' && typeof model.lastTest.checkedAt === 'string' && Number.isFinite(Date.parse(model.lastTest.checkedAt))))) throw new Error('registry_data_corrupt');
+    if (typeof model.createdAt !== 'string' || !Number.isFinite(Date.parse(model.createdAt)) || typeof model.updatedAt !== 'string' || !Number.isFinite(Date.parse(model.updatedAt))) throw new Error('registry_data_corrupt');
+  }
+  if (registry.defaultModelId !== null && !ids.has(registry.defaultModelId)) throw new Error('registry_data_corrupt');
+  return registry;
+}
+
+function getRegistryStub(env) {
+  if (!env.AI_REGISTRY) throw new Error('registry_storage_not_configured');
+  const id = env.AI_REGISTRY.idFromName('rxora-ai-global-registry-v1');
+  return env.AI_REGISTRY.get(id);
+}
+
+async function loadRegistry(env) {
+  const stub = getRegistryStub(env);
+  const response = await stub.fetch('https://registry.internal/registry/read', { method: 'GET' });
+  if (!response.ok) throw new Error('registry_read_failed');
+  const data = await response.json();
+  return validateStoredRegistry(data);
+}
+
+async function saveRegistry(env, registry) {
+  const stub = getRegistryStub(env);
+  const response = await stub.fetch('https://registry.internal/registry/write', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(registry)
+  });
+  const payload = await response.json().catch(() => ({}));
+  if (response.status === 409) throw new Error('registry_write_conflict');
+  if (!response.ok || !payload.registry) throw new Error('registry_write_failed');
+  Object.assign(registry, payload.registry);
+  return registry;
+}
+
+async function consumeQuota(env, payload) {
+  const stub = getRegistryStub(env);
+  const response = await stub.fetch('https://registry.internal/quota', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(payload)
+  });
+  if (!response.ok) throw new Error('quota_service_unavailable');
+  return response.json();
+}
+
+
+async function recordChatConsent(env, userId) {
+  const stub = getRegistryStub(env);
+  const response = await stub.fetch('https://registry.internal/consent/record', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ userId: String(userId), policyVersion: CHAT_PRIVACY_POLICY_VERSION })
+  });
+  if (!response.ok) throw new Error('chat_consent_storage_unavailable');
+  return response.json();
+}
+
+async function revokeChatConsent(env, userId) {
+  const stub = getRegistryStub(env);
+  const response = await stub.fetch('https://registry.internal/consent/revoke', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ userId: String(userId) })
+  });
+  if (!response.ok) throw new Error('chat_consent_storage_unavailable');
+  return response.json();
+}
+
+function publicList(registry) {
+  return {
+    models: registry.models.map((model) => toPublicModel(model, registry.defaultModelId, registry)).filter(Boolean),
+    defaultModelId: registry.defaultModelId,
+    allowPaidModels: registry.allowPaidModels === true,
+    policy: {
+      defaultCostTier: 'free',
+      paidModelsRequireManualEnable: true,
+      paidModelsUsedAsAutomaticFallback: false
+    },
+    providers: Object.entries(PROVIDERS).map(([id, provider]) => ({ id, label: provider.label }))
+  };
+}
+
+function findModel(registry, id) {
+  const model = registry.models.find((item) => item.id === id);
+  if (!model) throw new Error('model_not_found');
+  return model;
+}
+
+async function authorizeTelegramUser(request, env) {
+  if (!env.TELEGRAM_BOT_ID) throw new Error('gateway_auth_not_configured');
+  const raw = request.headers.get('X-Telegram-Init-Data') || '';
+  const identity = await validateTelegramInitData(raw, String(env.TELEGRAM_BOT_ID), { publicKeyHex: String(env.TELEGRAM_PUBLIC_KEY_HEX || TELEGRAM_PRODUCTION_ED25519_PUBLIC_KEY) });
+  return identity.userId;
+}
+
+async function authorizeOwner(request, env) {
+  if (!env.OWNER_TELEGRAM_IDS) throw new Error('gateway_auth_not_configured');
+  const userId = await authorizeTelegramUser(request, env);
+  const owners = parseOwnerIds(env.OWNER_TELEGRAM_IDS);
+  if (!owners.has(userId)) throw new Error('owner_access_denied');
+  return userId;
+}
+
+async function probeModel(model, env) {
+  if (!env.VAULT_ENCRYPTION_KEY) throw new Error('vault_encryption_key_not_configured');
+  const provider = PROVIDERS[model.provider];
+  if (!provider) throw new Error('provider_not_supported');
+  let apiKey;
+  try { apiKey = await decryptApiKey(model.encryptedKey, env.VAULT_ENCRYPTION_KEY); }
+  catch { throw new Error('vault_decryption_failed'); }
+
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), TEST_TIMEOUT_MS);
+  const started = Date.now();
+  try {
+    const response = await fetch(`${provider.baseUrl}/chat/completions`, {
+      method: 'POST',
+      redirect: 'error',
+      signal: controller.signal,
+      headers: {
+        'Authorization': `Bearer ${apiKey}`,
+        'Content-Type': 'application/json',
+        'Accept': 'application/json',
+        ...(model.provider === 'openrouter' ? { 'HTTP-Referer': env.APP_ORIGIN, 'X-Title': 'RxORA AI connectivity test' } : {})
+      },
+      body: JSON.stringify({
+        model: model.modelId,
+        messages: [{ role: 'user', content: 'Reply with exactly: RXORA_OK' }],
+        max_tokens: 16,
+        stream: false
+      })
+    });
+    const latencyMs = Date.now() - started;
+    if (!response.ok) return { ok: false, latencyMs, errorCode: `provider_http_${response.status}` };
+    let payload;
+    try { payload = await readJsonLimited(response, 32 * 1024); }
+    catch (error) {
+      return { ok: false, latencyMs, errorCode: error?.message === 'provider_response_too_large' ? 'provider_response_too_large' : 'provider_invalid_json' };
+    }
+    const answer = payload?.choices?.[0]?.message?.content;
+    if (typeof answer !== 'string' || answer.trim().length === 0) return { ok: false, latencyMs, errorCode: 'provider_empty_response' };
+    if (!answer.includes('RXORA_OK')) return { ok: false, latencyMs, errorCode: 'provider_unexpected_response' };
+    return { ok: true, latencyMs, errorCode: null };
+  } catch (error) {
+    return {
+      ok: false,
+      latencyMs: Date.now() - started,
+      errorCode: error?.name === 'AbortError' || error?.name === 'TimeoutError' ? 'provider_timeout' : 'provider_network_error'
+    };
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+function validateChatConsent(consent) {
+  if (!consent || typeof consent !== 'object' || Array.isArray(consent) || consent.accepted !== true) {
+    throw new Error('chat_consent_required');
+  }
+  if (consent.policyVersion !== CHAT_PRIVACY_POLICY_VERSION) {
+    throw new Error('chat_consent_version_required');
+  }
+}
+
+const PATIENT_SPECIFIC_DOSE_PATTERN = /(\b(dose|dosage|mg\s*\/\s*kg|mg\s+per\s+kg|dose\s*calculation|how many mg|how much should i give|what dose should i give)\b|جرعة|الجرعه|الجرعة|كم\s*(?:جرعة|ملغم|مليغرام|اعطي|أعطي)|احسب\s*(?:الجرعة|جرعه))/i;
+
+function validateChatMessages(input) {
+  if (!input || typeof input !== 'object' || Array.isArray(input) || !Array.isArray(input.messages)) throw new Error('chat_input_invalid');
+  if (input.messages.length < 1 || input.messages.length > 8) throw new Error('chat_history_invalid');
+  const submitted = input.messages.map((item) => {
+    if (!item || typeof item !== 'object' || !['user', 'assistant'].includes(item.role)) throw new Error('chat_message_invalid');
+    if (typeof item.content !== 'string') throw new Error('chat_message_invalid');
+    const content = item.content.trim();
+    if (!content || content.length > 2_000) throw new Error('chat_message_invalid');
+    return { role: item.role, content };
+  });
+  if (submitted[submitted.length - 1].role !== 'user') throw new Error('chat_last_message_must_be_user');
+
+  // Browser-supplied assistant turns are not authenticated, so never forward them upstream.
+  const userMessages = submitted.filter((item) => item.role === 'user');
+  if (userMessages.some((item) => PATIENT_SPECIFIC_DOSE_PATTERN.test(item.content))) {
+    throw new Error('patient_specific_dosing_not_supported');
+  }
+  return userMessages;
+}
+
+function selectChatCandidates(registry) {
+  const ready = registry.models.filter((model) =>
+    model.active === true &&
+    isModelReadyForActivation(model) &&
+    isModelAllowedByPolicy(model, registry)
+  );
+  const candidates = [];
+  const defaultModel = ready.find((model) => model.id === registry.defaultModelId);
+  if (defaultModel) candidates.push(defaultModel);
+  for (const model of ready) {
+    if (model.id === defaultModel?.id) continue;
+    // Automatic fallback is always free, even when the owner has manually enabled paid models.
+    if (isFreeModel(model.provider, model.modelId)) candidates.push(model);
+  }
+  return candidates;
+}
+
+function isRetryableProviderFailure(errorCode) {
+  if (['provider_timeout', 'provider_network_error', 'provider_invalid_json', 'provider_empty_response', 'provider_unexpected_response', 'provider_response_too_large'].includes(errorCode)) return true;
+  const status = Number(String(errorCode || '').replace('provider_http_', ''));
+  return status === 408 || status === 425 || status === 429 || (status >= 500 && status <= 599);
+}
+
+async function completeWithModel(model, messages, env) {
+  const provider = PROVIDERS[model.provider];
+  let apiKey;
+  try { apiKey = await decryptApiKey(model.encryptedKey, env.VAULT_ENCRYPTION_KEY); }
+  catch { return { ok: false, errorCode: 'vault_decryption_failed' }; }
+
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), CHAT_TIMEOUT_MS);
+  try {
+    const response = await fetch(`${provider.baseUrl}/chat/completions`, {
+      method: 'POST',
+      redirect: 'error',
+      signal: controller.signal,
+      headers: {
+        'Authorization': `Bearer ${apiKey}`,
+        'Content-Type': 'application/json',
+        'Accept': 'application/json',
+        ...(model.provider === 'openrouter' ? { 'HTTP-Referer': env.APP_ORIGIN, 'X-Title': 'RxORA AI educational assistant' } : {})
+      },
+      body: JSON.stringify({
+        model: model.modelId,
+        messages: [{ role: 'system', content: EDUCATIONAL_SYSTEM_PROMPT }, ...messages],
+        max_tokens: 900,
+        temperature: 0.2,
+        stream: false
+      })
+    });
+    if (!response.ok) return { ok: false, errorCode: `provider_http_${response.status}` };
+    const payload = await readJsonLimited(response);
+    const reply = payload?.choices?.[0]?.message?.content;
+    if (typeof reply !== 'string' || !reply.trim()) return { ok: false, errorCode: 'provider_empty_response' };
+    return {
+      ok: true,
+      reply: reply.trim().slice(0, 12_000),
+      resolvedModelId: typeof payload.model === 'string' ? payload.model.slice(0, 160) : model.modelId
+    };
+  } catch (error) {
+    return { ok: false, errorCode: error?.name === 'AbortError' || error?.name === 'TimeoutError' ? 'provider_timeout' : 'provider_network_error' };
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+async function handleChatRoute(request, env, cors) {
+  const userId = await authorizeTelegramUser(request, env);
+  const body = await readJsonBody(request);
+  validateChatConsent(body.consent);
+  const messages = validateChatMessages(body);
+  const registry = await loadRegistry(env);
+  const candidates = selectChatCandidates(registry).slice(0, MAX_CHAT_ATTEMPTS);
+  if (candidates.length === 0) throw new Error('free_model_unavailable');
+
+  const firstAttemptQuota = await consumeQuota(env, { type: 'chat', userId: String(userId) });
+  if (!firstAttemptQuota.allowed) throw new Error(firstAttemptQuota.code || 'chat_gateway_daily_limit_reached');
+
+  let lastError = 'ai_provider_unavailable';
+  let consentRecorded = false;
+  for (let index = 0; index < candidates.length; index += 1) {
+    if (index > 0) {
+      const fallbackQuota = await consumeQuota(env, { type: 'provider' });
+      if (!fallbackQuota.allowed) throw new Error(fallbackQuota.code || 'chat_gateway_daily_limit_reached');
+    }
+    if (!consentRecorded) {
+      // Record only the policy version and server time immediately before the first upstream request.
+      await recordChatConsent(env, userId);
+      consentRecorded = true;
+    }
+    const model = candidates[index];
+    const result = await completeWithModel(model, messages, env);
+    if (result.ok) {
+      return jsonResponse(200, {
+        reply: result.reply,
+        provider: model.provider,
+        modelId: model.modelId,
+        resolvedModelId: result.resolvedModelId,
+        costTier: isFreeModel(model.provider, model.modelId) ? 'free' : 'paid',
+        fallbackUsed: index > 0,
+        attempts: index + 1,
+        disclaimer: 'Educational information only; not diagnosis, prescribing, or a clinical safety clearance.'
+      }, cors);
+    }
+    lastError = result.errorCode || 'ai_provider_unavailable';
+    if (!isRetryableProviderFailure(lastError)) break;
+  }
+  throw new Error(lastError === 'provider_http_429' ? 'free_provider_rate_limited' : 'ai_providers_unavailable');
+}
+
+async function handleChatConsentRevoke(request, env, cors) {
+  const userId = await authorizeTelegramUser(request, env);
+  await revokeChatConsent(env, userId);
+  return jsonResponse(200, { revoked: true }, cors);
+}
+
+async function handleOwnerRoute(path, request, env) {
+  await authorizeOwner(request, env);
+  const body = await readJsonBody(request);
+  const registry = await loadRegistry(env);
+
+  if (path === '/owner/models/list') return jsonResponse(200, publicList(registry));
+
+  if (path === '/owner/policy/paid') {
+    if (typeof body.enabled !== 'boolean') throw new Error('paid_policy_invalid');
+    registry.allowPaidModels = body.enabled;
+    if (!body.enabled) {
+      for (const model of registry.models) {
+        if (!isFreeModel(model.provider, model.modelId)) model.active = false;
+      }
+      const currentDefault = registry.models.find((model) => model.id === registry.defaultModelId);
+      if (currentDefault && !isFreeModel(currentDefault.provider, currentDefault.modelId)) registry.defaultModelId = null;
+    }
+    await saveRegistry(env, registry);
+    return jsonResponse(200, { saved: true, ...publicList(registry) });
+  }
+
+  if (path === '/owner/models/save') {
+    const normalized = validateModelInput(body, { requireApiKey: !body.id });
+    const model = body.id ? registry.models.find((item) => item.id === body.id) : null;
+    if (body.id && !model) throw new Error('model_not_found');
+    if (!model && registry.models.length >= 20) throw new Error('model_limit_reached');
+    const encryptedKey = normalized.apiKey
+      ? await encryptApiKey(normalized.apiKey, env.VAULT_ENCRYPTION_KEY)
+      : model?.encryptedKey;
+    if (!encryptedKey) throw new Error('api_key_required');
+    const now = new Date().toISOString();
+    const saved = {
+      id: model?.id || crypto.randomUUID(),
+      provider: normalized.provider,
+      label: normalized.label,
+      modelId: normalized.modelId,
+      encryptedKey,
+      active: false,
+      createdAt: model?.createdAt || now,
+      updatedAt: now,
+      lastTest: null
+    };
+    registry.models = model
+      ? registry.models.map((item) => item.id === saved.id ? saved : item)
+      : [...registry.models, saved];
+    if (registry.defaultModelId === saved.id) registry.defaultModelId = null;
+    await saveRegistry(env, registry);
+    return jsonResponse(200, { saved: true, model: toPublicModel(saved, registry.defaultModelId, registry) });
+  }
+
+  if (path === '/owner/models/test') {
+    const model = findModel(registry, String(body.id || ''));
+    if (!isModelAllowedByPolicy(model, registry)) throw new Error('paid_models_disabled');
+    const providerQuota = await consumeQuota(env, { type: 'provider' });
+    if (!providerQuota.allowed) throw new Error(providerQuota.code || 'chat_gateway_daily_limit_reached');
+    const result = await probeModel(model, env);
+    model.lastTest = { ...result, checkedAt: new Date().toISOString() };
+    if (!result.ok) {
+      model.active = false;
+      if (registry.defaultModelId === model.id) registry.defaultModelId = null;
+    }
+    await saveRegistry(env, registry);
+    return jsonResponse(200, {
+      ...result,
+      checkedAt: model.lastTest.checkedAt,
+      model: toPublicModel(model, registry.defaultModelId, registry)
+    });
+  }
+
+  if (path === '/owner/models/default') {
+    const model = findModel(registry, String(body.id || ''));
+    if (!isModelAllowedByPolicy(model, registry)) throw new Error('paid_models_disabled');
+    if (!isModelReadyForActivation(model)) throw new Error('model_requires_successful_test_within_24h');
+    model.active = true;
+    registry.defaultModelId = model.id;
+    await saveRegistry(env, registry);
+    return jsonResponse(200, { saved: true, ...publicList(registry) });
+  }
+
+  if (path === '/owner/models/clear-default') {
+    const model = findModel(registry, String(body.id || ''));
+    if (registry.defaultModelId !== model.id) throw new Error('model_not_default');
+    registry.defaultModelId = null;
+    await saveRegistry(env, registry);
+    return jsonResponse(200, { saved: true, ...publicList(registry) });
+  }
+
+  if (path === '/owner/models/toggle') {
+    const model = findModel(registry, String(body.id || ''));
+    const active = body.active === true;
+    if (active && !isModelAllowedByPolicy(model, registry)) throw new Error('paid_models_disabled');
+    if (active && !isModelReadyForActivation(model)) throw new Error('model_requires_successful_test_within_24h');
+    model.active = active;
+    if (!active && registry.defaultModelId === model.id) registry.defaultModelId = null;
+    await saveRegistry(env, registry);
+    return jsonResponse(200, { saved: true, ...publicList(registry) });
+  }
+
+  if (path === '/owner/models/delete') {
+    const id = String(body.id || '');
+    findModel(registry, id);
+    registry.models = registry.models.filter((item) => item.id !== id);
+    if (registry.defaultModelId === id) registry.defaultModelId = null;
+    await saveRegistry(env, registry);
+    return jsonResponse(200, { deleted: true, ...publicList(registry) });
+  }
+
+  return jsonResponse(404, { error: 'route_not_found' }, cors);
+}
+
+export class AIRegistry {
+  constructor(ctx) {
+    this.ctx = ctx;
+  }
+
+  async fetch(request) {
+    const url = new URL(request.url);
+    if (url.pathname === '/registry/read' && request.method === 'GET') {
+      const registry = this.ctx.storage.kv.get('registry');
+      return jsonResponse(200, registry || DEFAULT_REGISTRY());
+    }
+
+    if (url.pathname === '/registry/write' && request.method === 'POST') {
+      let incoming;
+      try { incoming = await request.json(); } catch { return jsonResponse(400, { error: 'invalid_json' }); }
+      if (!incoming || !Array.isArray(incoming.models) || incoming.models.length > 20 || !Number.isSafeInteger(incoming.revision)) {
+        return jsonResponse(400, { error: 'registry_invalid' });
+      }
+      const outcome = this.ctx.storage.transactionSync(() => {
+        const current = this.ctx.storage.kv.get('registry') || DEFAULT_REGISTRY();
+        if (incoming.revision !== current.revision) return { conflict: true, registry: current };
+        const next = {
+          version: 2,
+          revision: current.revision + 1,
+          updatedAt: new Date().toISOString(),
+          defaultModelId: typeof incoming.defaultModelId === 'string' ? incoming.defaultModelId : null,
+          allowPaidModels: incoming.allowPaidModels === true,
+          models: incoming.models
+        };
+        this.ctx.storage.kv.put('registry', next);
+        return { conflict: false, registry: next };
+      });
+      if (outcome.conflict) return jsonResponse(409, { error: 'registry_write_conflict', revision: outcome.registry.revision });
+      return jsonResponse(200, { registry: outcome.registry });
+    }
+
+    if (url.pathname === '/consent/record' && request.method === 'POST') {
+      let body;
+      try { body = await request.json(); } catch { return jsonResponse(400, { error: 'invalid_json' }); }
+      const userId = String(body?.userId || '');
+      if (!/^\d{1,20}$/.test(userId)) return jsonResponse(400, { error: 'consent_user_invalid' });
+      if (body?.policyVersion !== CHAT_PRIVACY_POLICY_VERSION) return jsonResponse(400, { error: 'chat_consent_version_required' });
+      const acceptedAt = new Date().toISOString();
+      this.ctx.storage.transactionSync(() => {
+        this.ctx.storage.kv.put(`chatConsent:${userId}`, {
+          policyVersion: CHAT_PRIVACY_POLICY_VERSION,
+          acceptedAt
+        });
+      });
+      return jsonResponse(200, { saved: true, policyVersion: CHAT_PRIVACY_POLICY_VERSION, acceptedAt });
+    }
+
+    if (url.pathname === '/consent/revoke' && request.method === 'POST') {
+      let body;
+      try { body = await request.json(); } catch { return jsonResponse(400, { error: 'invalid_json' }); }
+      const userId = String(body?.userId || '');
+      if (!/^\d{1,20}$/.test(userId)) return jsonResponse(400, { error: 'consent_user_invalid' });
+      this.ctx.storage.transactionSync(() => {
+        this.ctx.storage.kv.delete(`chatConsent:${userId}`);
+      });
+      return jsonResponse(200, { revoked: true });
+    }
+
+    if (url.pathname === '/quota' && request.method === 'POST') {
+      let body;
+      try { body = await request.json(); } catch { return jsonResponse(400, { error: 'invalid_json' }); }
+      const type = body?.type;
+      const userId = String(body?.userId || '');
+      if (type !== 'chat' && type !== 'provider') return jsonResponse(400, { error: 'quota_request_invalid' });
+      if (type === 'chat' && !/^\d{1,20}$/.test(userId)) return jsonResponse(400, { error: 'quota_user_invalid' });
+      const day = new Date().toISOString().slice(0, 10);
+      const minute = Math.floor(Date.now() / 60_000);
+      const outcome = this.ctx.storage.transactionSync(() => {
+        let usage = this.ctx.storage.kv.get('chatUsage');
+        if (!usage || usage.day !== day) usage = { day, providerDaily: 0, providerMinute: 0, minute, users: {} };
+        if (usage.minute !== minute) { usage.minute = minute; usage.providerMinute = 0; }
+        if (type === 'chat') {
+          const count = Number(usage.users[userId] || 0);
+          if (count >= CHAT_USER_DAILY_LIMIT) return { allowed: false, code: 'chat_user_daily_limit_reached' };
+        }
+        if (usage.providerDaily >= CHAT_GATEWAY_DAILY_LIMIT) return { allowed: false, code: 'chat_gateway_daily_limit_reached' };
+        if (usage.providerMinute >= CHAT_GATEWAY_PER_MINUTE_LIMIT) return { allowed: false, code: 'chat_gateway_rate_limited' };
+        usage.providerDaily += 1;
+        usage.providerMinute += 1;
+        if (type === 'chat') usage.users[userId] = Number(usage.users[userId] || 0) + 1;
+        this.ctx.storage.kv.put('chatUsage', usage);
+        return { allowed: true, remainingDaily: type === 'provider' ? CHAT_GATEWAY_DAILY_LIMIT - usage.providerDaily : CHAT_USER_DAILY_LIMIT - usage.users[userId] };
+      });
+      return jsonResponse(200, outcome);
+    }
+
+    return jsonResponse(404, { error: 'not_found' });
+  }
+}
+
+export default {
+  async fetch(request, env) {
+    const url = new URL(request.url);
+    const cors = corsFor(request, env);
+
+    if (request.method === 'OPTIONS') {
+      if (!cors) return jsonResponse(403, { error: 'origin_not_allowed' });
+      return new Response(null, { status: 204, headers: cors });
+    }
+
+    if (url.pathname === '/health' && request.method === 'GET') {
+      if (request.headers.has('Origin') && !cors) return jsonResponse(403, { error: 'origin_not_allowed' });
+      const configured = Boolean(env.TELEGRAM_BOT_ID && env.OWNER_TELEGRAM_IDS && env.VAULT_ENCRYPTION_KEY && env.AI_REGISTRY);
+      let registryStatus = configured ? 'unavailable' : 'not_configured';
+      let chatReady = false;
+      if (configured) {
+        try {
+          const registry = await loadRegistry(env);
+          registryStatus = 'ok';
+          chatReady = selectChatCandidates(registry).length > 0;
+        } catch {
+          registryStatus = 'unavailable';
+        }
+      }
+      return jsonResponse(200, {
+        status: configured && registryStatus === 'ok' ? 'ok' : 'setup_required',
+        service: 'rxora-ai-gateway',
+        registryStatus,
+        capabilities: ['owner-model-registry', 'provider-connectivity-tests', 'free-model-routing', 'automatic-free-fallback'],
+        userChatEnabled: configured && registryStatus === 'ok' && chatReady,
+        chatAvailability: !configured ? 'setup_required' : registryStatus !== 'ok' ? 'registry_unavailable' : chatReady ? 'ready' : 'no_tested_active_model'
+      }, cors || {});
+    }
+
+    if (!cors) return jsonResponse(403, { error: 'origin_not_allowed' });
+    if (request.method !== 'POST') return jsonResponse(405, { error: 'method_not_allowed' }, cors);
+
+    try {
+      if (url.pathname === '/chat') return await handleChatRoute(request, env, cors);
+      if (url.pathname === '/chat/consent/revoke') return await handleChatConsentRevoke(request, env, cors);
+      return await handleOwnerRoute(url.pathname, request, env).then(async (response) => {
+        const headers = new Headers(response.headers);
+        for (const [key, value] of Object.entries(cors)) headers.set(key, value);
+        return new Response(response.body, { status: response.status, headers });
+      });
+    } catch (error) {
+      const message = String(error?.message || 'gateway_request_failed');
+      const authErrors = new Set([
+        'telegram_init_data_missing_or_invalid', 'telegram_init_data_invalid', 'telegram_init_data_duplicate_fields',
+        'telegram_hash_missing', 'telegram_signature_missing', 'telegram_signature_invalid',
+        'telegram_signature_validation_unavailable', 'telegram_auth_date_invalid', 'telegram_auth_date_in_future',
+        'telegram_init_data_expired', 'telegram_user_invalid'
+      ]);
+      const status = message === 'owner_access_denied' || message === 'origin_not_allowed' ? 403
+        : authErrors.has(message) ? 401
+          : message === 'model_not_found' ? 404
+            : message === 'content_type_must_be_json' ? 415
+              : message.includes('limit_reached') || message.includes('rate_limited') ? 429
+                : message === 'free_model_unavailable' || message === 'ai_providers_unavailable' || message.startsWith('provider_http_') ? 503
+                  : message === 'patient_specific_dosing_not_supported' ? 422
+                    : message === 'registry_write_conflict' ? 409
+                      : message === 'model_limit_reached' || message === 'model_not_default' || message.includes('requires_successful_test') || message === 'paid_models_disabled' ? 409
+                        : message.endsWith('_invalid') || message.endsWith('_required') || message.endsWith('_missing') ? 400
+                          : 500;
+      const safeCodes = new Set([
+        'gateway_auth_not_configured', 'owner_access_denied', 'telegram_init_data_missing_or_invalid',
+        'telegram_init_data_invalid', 'telegram_init_data_duplicate_fields', 'telegram_hash_missing',
+        'telegram_signature_missing', 'telegram_signature_invalid', 'telegram_signature_validation_unavailable',
+        'telegram_bot_id_not_configured', 'telegram_auth_date_invalid', 'telegram_auth_date_in_future',
+        'telegram_init_data_expired', 'telegram_user_invalid', 'owner_ids_not_configured', 'owner_ids_invalid',
+        'content_type_must_be_json', 'request_body_too_large', 'request_json_invalid', 'model_input_invalid',
+        'provider_not_supported', 'model_label_invalid', 'model_id_invalid', 'api_key_invalid', 'api_key_required',
+        'model_not_found', 'model_not_default', 'model_limit_reached', 'vault_encryption_key_not_configured',
+        'vault_key_invalid', 'vault_key_must_be_32_bytes_base64', 'encrypted_key_format_invalid',
+        'encrypted_key_iv_invalid', 'vault_decryption_failed', 'model_requires_successful_test_within_24h',
+        'paid_models_disabled', 'paid_policy_invalid', 'crypto_unavailable', 'provider_response_too_large',
+        'provider_invalid_json', 'provider_empty_response', 'provider_unexpected_response', 'provider_timeout',
+        'provider_network_error', 'registry_storage_not_configured', 'registry_read_failed', 'registry_write_failed',
+        'registry_write_conflict', 'registry_data_corrupt', 'chat_input_invalid', 'chat_history_invalid',
+        'chat_message_invalid', 'chat_last_message_must_be_user', 'chat_consent_required', 'chat_consent_version_required', 'chat_consent_storage_unavailable', 'consent_user_invalid', 'patient_specific_dosing_not_supported',
+        'free_model_unavailable', 'free_provider_rate_limited', 'chat_user_daily_limit_reached', 'chat_gateway_daily_limit_reached',
+        'chat_gateway_rate_limited', 'quota_service_unavailable', 'ai_providers_unavailable'
+      ]);
+      const code = safeCodes.has(message) ? message : 'gateway_request_failed';
+      return jsonResponse(status, { error: code }, cors);
+    }
+  }
+};
