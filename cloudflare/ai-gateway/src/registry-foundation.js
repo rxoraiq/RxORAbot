@@ -50,9 +50,14 @@ function assertNonNegativeNumber(value, code) {
 
 export const REGISTRY_RECORD_FAMILIES = Object.freeze(Object.keys(FAMILIES));
 
+export function registryRecordStoragePrefix(type) {
+  if (typeof type !== 'string' || !Object.hasOwn(FAMILIES, type)) throw new Error('registry_record_type_invalid');
+  return FAMILIES[type].prefix + ':';
+}
+
 export function registryRecordStorageKey(type, record) {
+  if (typeof type !== 'string' || !Object.hasOwn(FAMILIES, type)) throw new Error('registry_record_type_invalid');
   const family = FAMILIES[type];
-  if (!family) throw new Error('registry_record_type_invalid');
   assertObject(record);
   const parts = family.fields.map((field) => assertId(record[field]));
   return `${family.prefix}:${parts.join(':')}`;
@@ -60,7 +65,7 @@ export function registryRecordStorageKey(type, record) {
 
 export function validateVersionedRegistryRecord(record) {
   assertObject(record);
-  if (record.schemaVersion !== 1 || typeof record.type !== 'string' || !FAMILIES[record.type]) throw new Error('registry_record_schema_invalid');
+  if (record.schemaVersion !== 1 || typeof record.type !== 'string' || !Object.hasOwn(FAMILIES, record.type)) throw new Error('registry_record_schema_invalid');
   for (const forbidden of ['apiKey', 'rawCredential', 'decryptedCredential', 'secretKey', 'accessToken']) {
     if (Object.hasOwn(record, forbidden)) throw new Error('registry_plaintext_secret_forbidden');
   }

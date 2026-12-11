@@ -2,6 +2,7 @@ import test from 'node:test';
 import {
   REGISTRY_RECORD_FAMILIES,
   registryRecordStorageKey,
+  registryRecordStoragePrefix,
   validateVersionedRegistryRecord,
   buildRegistryIndexEntries
 } from '../cloudflare/ai-gateway/src/registry-foundation.js';
@@ -60,9 +61,27 @@ function createRegistryBinding() {
     kv: {
       get(key) { const value = values.get(key); return value === undefined ? undefined : structuredClone(value); },
       put(key, value) { values.set(key, structuredClone(value)); },
-      delete(key) { return values.delete(key); }
+      delete(key) { return values.delete(key); },
+      list(options = {}) {
+        let entries = [...values.entries()].sort(([a], [b]) => a.localeCompare(b));
+        if (options.prefix !== undefined) entries = entries.filter(([key]) => key.startsWith(options.prefix));
+        if (options.startAfter !== undefined) entries = entries.filter(([key]) => key > options.startAfter);
+        if (options.start !== undefined) entries = entries.filter(([key]) => key >= options.start);
+        if (options.end !== undefined) entries = entries.filter(([key]) => key < options.end);
+        if (options.reverse === true) entries.reverse();
+        if (Number.isSafeInteger(options.limit)) entries = entries.slice(0, options.limit);
+        return new Map(entries.map(([key, value]) => [key, structuredClone(value)]));
+      }
     },
-    transactionSync(callback) { return callback(); }
+    transactionSync(callback) {
+      const snapshot = new Map([...values.entries()].map(([key, value]) => [key, structuredClone(value)]));
+      try { return callback(); }
+      catch (error) {
+        values.clear();
+        for (const [key, value] of snapshot) values.set(key, value);
+        throw error;
+      }
+    }
   };
   const object = new AIRegistry({ storage });
   return {
@@ -71,6 +90,14 @@ function createRegistryBinding() {
     object,
     storage
   };
+}
+
+async function registryInternalRequest(binding, path, body = {}) {
+  return binding.object.fetch(new Request('https://registry.internal' + path, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(body)
+  }));
 }
 
 function makeEnv(extra = {}) {
@@ -1280,4 +1307,153 @@ test('derived indexes are deterministic, deduplicated and rebuildable from canon
   assert.ok(indexes.some((entry) => entry.key === `providerPrincipalIndex:v1:openrouter:${'a'.repeat(64)}`));
   assert.ok(indexes.some((entry) => entry.key === 'connectionModelAccessIndex:v1:key-a'));
   assert.ok(indexes.some((entry) => entry.key === 'quotaBucketBindingBucketIndex:v1:bucket-a'));
+});
+
+test('AIRegistry stores versioned records and updates derived indexes on upsert and delete', async () => {
+  const binding = createRegistryBinding();
+  const first = connection('storage-key-a');
+  const create = await registryInternalRequest(binding, '/registry/v1/record/put', { record: first });
+  assert.equal(create.status, 200);
+  assert.equal((await create.json()).disposition, 'created');
+
+  const read = await registryInternalRequest(binding, '/registry/v1/record/get', {
+    type: 'providerConnection', identity: { id: first.id }
+  });
+  const readPayload = await read.json();
+  assert.equal(read.status, 200);
+  assert.equal(readPayload.found, true);
+  assert.equal(readPayload.record.id, first.id);
+
+  const oldIndexKey = 'providerConnectionIndex:v1:openrouter';
+  assert.deepEqual(binding.storage.kv.get(oldIndexKey).recordKeys, ['providerConnection:v1:storage-key-a']);
+
+  const updated = { ...first, provider: 'groq' };
+  const update = await registryInternalRequest(binding, '/registry/v1/record/put', { record: updated });
+  assert.equal(update.status, 200);
+  assert.equal((await update.json()).disposition, 'updated');
+  assert.equal(binding.storage.kv.get(oldIndexKey), undefined);
+  assert.deepEqual(
+    binding.storage.kv.get('providerConnectionIndex:v1:groq').recordKeys,
+    ['providerConnection:v1:storage-key-a']
+  );
+
+  const deletion = await registryInternalRequest(binding, '/registry/v1/record/delete', {
+    type: 'providerConnection', identity: { id: first.id }
+  });
+  assert.equal(deletion.status, 200);
+  assert.equal((await deletion.json()).deleted, true);
+  assert.equal(binding.storage.kv.get('providerConnection:v1:storage-key-a'), undefined);
+  assert.equal(binding.storage.kv.get('providerConnectionIndex:v1:groq'), undefined);
+
+  const repeatDelete = await registryInternalRequest(binding, '/registry/v1/record/delete', {
+    type: 'providerConnection', identity: { id: first.id }
+  });
+  assert.equal((await repeatDelete.json()).deleted, false);
+});
+
+test('AIRegistry record listing is bounded and uses stable startAfter pagination', async () => {
+  const binding = createRegistryBinding();
+  for (const id of ['model-a', 'model-b', 'model-c']) {
+    const response = await registryInternalRequest(binding, '/registry/v1/record/put', {
+      record: {
+        schemaVersion: 1, type: 'providerModelDefinition', id,
+        provider: 'openrouter', providerModelId: 'vendor/' + id,
+        modelLifecycleStatus: 'active'
+      }
+    });
+    assert.equal(response.status, 200);
+  }
+
+  const firstPage = await registryInternalRequest(binding, '/registry/v1/records/list', {
+    type: 'providerModelDefinition', limit: 2
+  });
+  const firstPayload = await firstPage.json();
+  assert.equal(firstPage.status, 200);
+  assert.deepEqual(firstPayload.records.map((item) => item.id), ['model-a', 'model-b']);
+  assert.equal(typeof firstPayload.nextCursor, 'string');
+
+  const secondPage = await registryInternalRequest(binding, '/registry/v1/records/list', {
+    type: 'providerModelDefinition', limit: 2, cursor: firstPayload.nextCursor
+  });
+  const secondPayload = await secondPage.json();
+  assert.equal(secondPage.status, 200);
+  assert.deepEqual(secondPayload.records.map((item) => item.id), ['model-c']);
+  assert.equal(secondPayload.nextCursor, null);
+
+  const invalidCursor = await registryInternalRequest(binding, '/registry/v1/records/list', {
+    type: 'providerModelDefinition', cursor: 'providerConnection:v1:wrong-family'
+  });
+  assert.equal(invalidCursor.status, 400);
+  assert.equal((await invalidCursor.json()).error, 'registry_cursor_invalid');
+});
+
+test('AIRegistry rebuilds derived indexes from canonical records without touching Registry v2', async () => {
+  const binding = createRegistryBinding();
+  const first = connection('rebuild-key-a');
+  const principal = {
+    schemaVersion: 1, type: 'providerPrincipal', id: 'rebuild-principal-a', provider: 'openrouter',
+    scopeType: 'account',
+    scopeFingerprint: { algorithm: 'HMAC-SHA-256', keyVersion: 'v1', value: 'c'.repeat(64) },
+    identitySource: 'provider_api', confidence: 'high'
+  };
+  for (const record of [first, principal]) {
+    const saved = await registryInternalRequest(binding, '/registry/v1/record/put', { record });
+    assert.equal(saved.status, 200);
+  }
+
+  const legacy = { version: 2, revision: 7, defaultModelId: null, allowPaidModels: false, models: [] };
+  binding.storage.kv.put('registry', legacy);
+  binding.storage.kv.delete('providerConnectionIndex:v1:openrouter');
+  binding.storage.kv.put('providerPrincipalIndex:v1:openrouter:' + 'c'.repeat(64), { key: 'corrupt', recordKeys: ['bad'] });
+
+  const rebuilt = await registryInternalRequest(binding, '/registry/v1/indexes/rebuild', {});
+  const rebuildPayload = await rebuilt.json();
+  assert.equal(rebuilt.status, 200);
+  assert.equal(rebuildPayload.rebuilt, true);
+  assert.equal(rebuildPayload.recordCount, 2);
+  assert.equal(rebuildPayload.indexCount, 2);
+  assert.deepEqual(binding.storage.kv.get('providerConnectionIndex:v1:openrouter').recordKeys, [
+    'providerConnection:v1:rebuild-key-a'
+  ]);
+  assert.deepEqual(binding.storage.kv.get('providerPrincipalIndex:v1:openrouter:' + 'c'.repeat(64)).recordKeys, [
+    'providerPrincipal:v1:rebuild-principal-a'
+  ]);
+
+  const legacyRead = await binding.object.fetch(new Request('https://registry.internal/registry/read'));
+  assert.deepEqual(await legacyRead.json(), legacy);
+});
+
+test('AIRegistry rejects invalid records and rolls back an index-corrupt upsert', async () => {
+  const binding = createRegistryBinding();
+  const invalid = { ...connection('invalid-key'), apiKey: 'must-not-be-stored' };
+  const invalidSave = await registryInternalRequest(binding, '/registry/v1/record/put', { record: invalid });
+  assert.equal(invalidSave.status, 400);
+  assert.equal((await invalidSave.json()).error, 'registry_plaintext_secret_forbidden');
+  assert.equal(binding.storage.kv.get('providerConnection:v1:invalid-key'), undefined);
+
+  const first = connection('safe-key');
+  const firstSave = await registryInternalRequest(binding, '/registry/v1/record/put', { record: first });
+  assert.equal(firstSave.status, 200);
+  binding.storage.kv.put('providerConnectionIndex:v1:openrouter', {
+    key: 'providerConnectionIndex:v1:openrouter', recordKeys: 'corrupt'
+  });
+
+  const second = connection('blocked-key');
+  const blocked = await registryInternalRequest(binding, '/registry/v1/record/put', { record: second });
+  assert.equal(blocked.status, 409);
+  assert.equal((await blocked.json()).error, 'registry_index_corrupt');
+  assert.equal(binding.storage.kv.get('providerConnection:v1:blocked-key'), undefined);
+  assert.deepEqual(binding.storage.kv.get('providerConnectionIndex:v1:openrouter'), {
+    key: 'providerConnectionIndex:v1:openrouter', recordKeys: 'corrupt'
+  });
+});
+
+test('versioned registry storage RPC is not exposed as a public Worker route', async () => {
+  const env = makeEnv();
+  const response = await aiGatewayWorker.fetch(ownerRequest('/registry/v1/records/list', {
+    type: 'providerConnection'
+  }), env);
+  assert.equal(response.status, 404);
+  assert.equal(response.headers.get('Access-Control-Allow-Origin'), 'https://app.example');
+  assert.equal((await response.json()).error, 'route_not_found');
 });

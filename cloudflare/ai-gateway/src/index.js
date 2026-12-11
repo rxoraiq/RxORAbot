@@ -13,6 +13,14 @@ import {
   toPublicModel
 } from './core.js';
 
+import {
+  REGISTRY_RECORD_FAMILIES,
+  registryRecordStorageKey,
+  registryRecordStoragePrefix,
+  validateVersionedRegistryRecord,
+  buildRegistryIndexEntries
+} from './registry-foundation.js';
+
 const MAX_BODY_BYTES = 24 * 1024;
 const MAX_PROVIDER_RESPONSE_BYTES = 96 * 1024;
 const TEST_TIMEOUT_MS = 20_000;
@@ -831,7 +839,113 @@ async function handleOwnerRoute(path, request, env) {
     return jsonResponse(200, { deleted: true, ...publicList(registry) });
   }
 
-  return jsonResponse(404, { error: 'route_not_found' }, cors);
+  return jsonResponse(404, { error: 'route_not_found' });
+}
+
+const REGISTRY_INDEX_PREFIXES = Object.freeze([
+  'providerConnectionIndex:v1:',
+  'providerPrincipalIndex:v1:',
+  'providerModelIndex:v1:',
+  'connectionModelAccessIndex:v1:',
+  'quotaBucketBindingSubjectIndex:v1:',
+  'quotaBucketBindingBucketIndex:v1:',
+  'quotaReservationIndex:v1:',
+  'routerActivityIndex:v1:'
+]);
+const MAX_REGISTRY_STORAGE_RECORDS = 5000;
+const MAX_REGISTRY_PAGE_SIZE = 200;
+
+async function readRegistryInternalBody(request) {
+  try {
+    const body = await request.json();
+    return body && typeof body === 'object' && !Array.isArray(body) ? body : null;
+  } catch {
+    return null;
+  }
+}
+
+function registryInternalError(error) {
+  const raw = String(error?.message || 'registry_operation_failed');
+  const code = /^registry_[a-z0-9_]+$/.test(raw) ? raw : 'registry_operation_failed';
+  const status = code === 'registry_rebuild_limit_exceeded' ? 413
+    : code === 'registry_storage_list_unavailable' ? 503
+      : ['registry_index_corrupt', 'registry_record_key_mismatch'].includes(code) ? 409
+        : 400;
+  return jsonResponse(status, { error: code });
+}
+
+function listRegistryStorageEntries(kv, options) {
+  if (!kv || typeof kv.list !== 'function') throw new Error('registry_storage_list_unavailable');
+  const result = kv.list(options);
+  if (result && typeof result.then === 'function') throw new Error('registry_storage_list_unavailable');
+  if (!result || typeof result[Symbol.iterator] !== 'function') throw new Error('registry_storage_list_unavailable');
+  return Array.from(result, (entry) => entry);
+}
+
+function validateStoredRegistryRecord(key, type, record) {
+  validateVersionedRegistryRecord(record);
+  if (record.type !== type || registryRecordStorageKey(type, record) !== key) {
+    throw new Error('registry_record_key_mismatch');
+  }
+  return record;
+}
+
+function updateRegistryRecordIndexes(kv, previousRecord, nextRecord) {
+  const changed = new Map();
+  const getMutableIndex = (key) => {
+    if (!changed.has(key)) {
+      const current = kv.get(key);
+      if (current !== undefined && (
+        !current || current.key !== key || !Array.isArray(current.recordKeys) ||
+        !current.recordKeys.every((value) => typeof value === 'string' && value.length > 0)
+      )) throw new Error('registry_index_corrupt');
+      changed.set(key, new Set(current?.recordKeys || []));
+    }
+    return changed.get(key);
+  };
+
+  if (previousRecord) {
+    const recordKey = registryRecordStorageKey(previousRecord.type, previousRecord);
+    for (const entry of buildRegistryIndexEntries([previousRecord])) {
+      getMutableIndex(entry.key).delete(recordKey);
+    }
+  }
+
+  if (nextRecord) {
+    const recordKey = registryRecordStorageKey(nextRecord.type, nextRecord);
+    for (const entry of buildRegistryIndexEntries([nextRecord])) {
+      getMutableIndex(entry.key).add(recordKey);
+    }
+  }
+
+  for (const [key, recordKeys] of [...changed.entries()].sort(([a], [b]) => a.localeCompare(b))) {
+    if (recordKeys.size === 0) kv.delete(key);
+    else kv.put(key, { key, recordKeys: [...recordKeys].sort((a, b) => a.localeCompare(b)) });
+  }
+}
+
+function rebuildRegistryRecordIndexes(kv, transactionSync) {
+  const records = [];
+  for (const type of REGISTRY_RECORD_FAMILIES) {
+    const prefix = registryRecordStoragePrefix(type);
+    const entries = listRegistryStorageEntries(kv, { prefix, limit: MAX_REGISTRY_STORAGE_RECORDS + 1 });
+    if (entries.length > MAX_REGISTRY_STORAGE_RECORDS) throw new Error('registry_rebuild_limit_exceeded');
+    for (const [key, record] of entries) {
+      records.push(validateStoredRegistryRecord(key, type, record));
+      if (records.length > MAX_REGISTRY_STORAGE_RECORDS) throw new Error('registry_rebuild_limit_exceeded');
+    }
+  }
+
+  const rebuilt = buildRegistryIndexEntries(records);
+  transactionSync(() => {
+    for (const prefix of REGISTRY_INDEX_PREFIXES) {
+      const existing = listRegistryStorageEntries(kv, { prefix, limit: MAX_REGISTRY_STORAGE_RECORDS + 1 });
+      if (existing.length > MAX_REGISTRY_STORAGE_RECORDS) throw new Error('registry_rebuild_limit_exceeded');
+      for (const [key] of existing) kv.delete(key);
+    }
+    for (const entry of rebuilt) kv.put(entry.key, entry);
+  });
+  return { recordCount: records.length, indexCount: rebuilt.length };
 }
 
 export class AIRegistry {
@@ -841,6 +955,101 @@ export class AIRegistry {
 
   async fetch(request) {
     const url = new URL(request.url);
+    if (url.pathname === '/registry/v1/record/get' && request.method === 'POST') {
+      const body = await readRegistryInternalBody(request);
+      if (!body) return jsonResponse(400, { error: 'invalid_json' });
+      try {
+        const key = registryRecordStorageKey(body.type, body.identity);
+        const record = this.ctx.storage.kv.get(key);
+        if (record === undefined) return jsonResponse(200, { found: false, key });
+        validateStoredRegistryRecord(key, body.type, record);
+        return jsonResponse(200, { found: true, key, record });
+      } catch (error) {
+        return registryInternalError(error);
+      }
+    }
+
+    if (url.pathname === '/registry/v1/record/put' && request.method === 'POST') {
+      const body = await readRegistryInternalBody(request);
+      if (!body) return jsonResponse(400, { error: 'invalid_json' });
+      try {
+        const record = validateVersionedRegistryRecord(body.record);
+        const key = registryRecordStorageKey(record.type, record);
+        const disposition = this.ctx.storage.transactionSync(() => {
+          const previous = this.ctx.storage.kv.get(key);
+          if (previous !== undefined) validateStoredRegistryRecord(key, record.type, previous);
+          updateRegistryRecordIndexes(this.ctx.storage.kv, previous, record);
+          this.ctx.storage.kv.put(key, record);
+          return previous === undefined ? 'created' : 'updated';
+        });
+        return jsonResponse(200, { saved: true, disposition, key });
+      } catch (error) {
+        return registryInternalError(error);
+      }
+    }
+
+    if (url.pathname === '/registry/v1/record/delete' && request.method === 'POST') {
+      const body = await readRegistryInternalBody(request);
+      if (!body) return jsonResponse(400, { error: 'invalid_json' });
+      try {
+        const key = registryRecordStorageKey(body.type, body.identity);
+        const deleted = this.ctx.storage.transactionSync(() => {
+          const previous = this.ctx.storage.kv.get(key);
+          if (previous === undefined) return false;
+          validateStoredRegistryRecord(key, body.type, previous);
+          updateRegistryRecordIndexes(this.ctx.storage.kv, previous, null);
+          this.ctx.storage.kv.delete(key);
+          return true;
+        });
+        return jsonResponse(200, { deleted, key });
+      } catch (error) {
+        return registryInternalError(error);
+      }
+    }
+
+    if (url.pathname === '/registry/v1/records/list' && request.method === 'POST') {
+      const body = await readRegistryInternalBody(request);
+      if (!body) return jsonResponse(400, { error: 'invalid_json' });
+      try {
+        const prefix = registryRecordStoragePrefix(body.type);
+        const limit = body.limit === undefined ? 100 : body.limit;
+        if (!Number.isSafeInteger(limit) || limit < 1 || limit > MAX_REGISTRY_PAGE_SIZE) {
+          throw new Error('registry_page_limit_invalid');
+        }
+        const options = { prefix, limit: limit + 1 };
+        if (body.cursor !== undefined && body.cursor !== null) {
+          if (typeof body.cursor !== 'string' || !body.cursor.startsWith(prefix) || body.cursor.length > 400) {
+            throw new Error('registry_cursor_invalid');
+          }
+          options.startAfter = body.cursor;
+        }
+        const entries = listRegistryStorageEntries(this.ctx.storage.kv, options);
+        const hasMore = entries.length > limit;
+        const page = entries.slice(0, limit);
+        const records = page.map(([key, record]) => validateStoredRegistryRecord(key, body.type, record));
+        return jsonResponse(200, {
+          records,
+          nextCursor: hasMore && page.length ? page[page.length - 1][0] : null
+        });
+      } catch (error) {
+        return registryInternalError(error);
+      }
+    }
+
+    if (url.pathname === '/registry/v1/indexes/rebuild' && request.method === 'POST') {
+      const body = await readRegistryInternalBody(request);
+      if (!body || Object.keys(body).length !== 0) return jsonResponse(400, { error: 'invalid_request' });
+      try {
+        const result = rebuildRegistryRecordIndexes(
+          this.ctx.storage.kv,
+          (callback) => this.ctx.storage.transactionSync(callback)
+        );
+        return jsonResponse(200, { rebuilt: true, ...result });
+      } catch (error) {
+        return registryInternalError(error);
+      }
+    }
+
     if (url.pathname === '/registry/read' && request.method === 'GET') {
       const registry = this.ctx.storage.kv.get('registry');
       return jsonResponse(200, registry || DEFAULT_REGISTRY());
