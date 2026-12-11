@@ -19,7 +19,7 @@ The future Worker secret is named `PROVIDER_FINGERPRINT_KEYRING`. It is separate
 }
 ```
 
-The parser rejects an invalid/oversized keyring, missing active version, non-32-byte keys, duplicate key material across versions, and any HMAC key equal to the decoded vault encryption key. The keyring secret is not added to `wrangler.jsonc`, the repository, GitHub Actions, or production secrets in this phase.
+The parser rejects an invalid/oversized keyring, missing active version, non-32-byte keys, duplicate key material across versions, and any HMAC key equal to the decoded vault encryption key. It returns an opaque frozen handle; raw key bytes remain in a module-private WeakMap and are not enumerable or JSON-serializable. Callers receive only the algorithm, active version, and version list. The keyring secret is not added to `wrangler.jsonc`, the repository, GitHub Actions, or production secrets in this phase.
 
 ## Domain separation
 

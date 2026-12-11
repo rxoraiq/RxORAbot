@@ -1482,6 +1482,9 @@ test('provider fingerprint keyring requires a separate versioned 256-bit HMAC ke
   assert.equal(parsed.algorithm, 'HMAC-SHA-256');
   assert.equal(parsed.activeKeyVersion, 'v1');
   assert.deepEqual(parsed.versions, ['v1']);
+  assert.deepEqual(Object.keys(parsed).sort(), ['activeKeyVersion', 'algorithm', 'versions']);
+  assert.equal(Object.hasOwn(parsed, 'keys'), false);
+  assert.equal(JSON.stringify(parsed).includes(hmac), false, 'serialized keyring metadata must not contain secret key material');
   await assert.rejects(() => fingerprintCredentialCandidates('credential', 'openrouter', {
     algorithm: 'HMAC-SHA-256', activeKeyVersion: 'v1', versions: ['v1'], keys: { v1: hmac }
   }, webcrypto), /provider_fingerprint_keyring_invalid/);

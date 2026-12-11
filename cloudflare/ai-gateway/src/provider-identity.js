@@ -5,7 +5,7 @@ const KEY_VERSION = /^[A-Za-z0-9._-]{1,40}$/;
 const PROVIDER = /^[a-z][a-z0-9-]{0,39}$/;
 const PRINCIPAL_SCOPES = new Set(['account', 'organization', 'project', 'workspace', 'provider_specific']);
 const MAX_KEY_VERSIONS = 8;
-const PARSED_KEYRINGS = new WeakSet();
+const PARSED_KEYRINGS = new WeakMap();
 
 function decodeBase64(value, code) {
   if (typeof value !== 'string' || value.length === 0 || value.length > 256 || !/^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$/.test(value)) {
@@ -67,7 +67,7 @@ export function parseProviderFingerprintKeyring(secretJson, vaultEncryptionKey) 
   const vaultBytes = decodeBase64(vaultEncryptionKey, 'provider_fingerprint_vault_key_invalid');
   if (vaultBytes.length !== 32) throw new Error('provider_fingerprint_vault_key_invalid');
 
-  const keys = Object.create(null);
+  const keyMaterial = Object.create(null);
   const priorKeyBytes = [];
   for (const version of versions) {
     const bytes = decodeBase64(parsed.keys[version], 'provider_fingerprint_key_invalid');
@@ -75,37 +75,35 @@ export function parseProviderFingerprintKeyring(secretJson, vaultEncryptionKey) 
     if (bytesEqual(bytes, vaultBytes)) throw new Error('provider_fingerprint_key_separation_invalid');
     if (priorKeyBytes.some((prior) => bytesEqual(bytes, prior))) throw new Error('provider_fingerprint_key_versions_not_unique');
     priorKeyBytes.push(bytes);
-    keys[version] = parsed.keys[version];
+    keyMaterial[version] = bytes;
   }
 
   const keyring = Object.freeze({
     algorithm: 'HMAC-SHA-256',
     activeKeyVersion: parsed.activeKeyVersion,
-    versions: Object.freeze(versions),
-    keys: Object.freeze(keys)
+    versions: Object.freeze(versions)
   });
-  PARSED_KEYRINGS.add(keyring);
+  PARSED_KEYRINGS.set(keyring, Object.freeze(keyMaterial));
   return keyring;
 }
 
 function assertKeyring(keyring) {
-  if (!keyring || typeof keyring !== 'object' || !PARSED_KEYRINGS.has(keyring) || keyring.algorithm !== 'HMAC-SHA-256' ||
+  const keyMaterial = keyring && typeof keyring === 'object' ? PARSED_KEYRINGS.get(keyring) : undefined;
+  if (!keyMaterial || keyring.algorithm !== 'HMAC-SHA-256' ||
       !KEY_VERSION.test(String(keyring.activeKeyVersion || '')) ||
       !Array.isArray(keyring.versions) || keyring.versions.length < 1 ||
       keyring.versions.length > MAX_KEY_VERSIONS || !keyring.versions.includes(keyring.activeKeyVersion) ||
       new Set(keyring.versions).size !== keyring.versions.length ||
-      !keyring.keys || typeof keyring.keys !== 'object' || Array.isArray(keyring.keys) ||
-      Object.keys(keyring.keys).length !== keyring.versions.length ||
+      Object.keys(keyMaterial).length !== keyring.versions.length ||
       keyring.versions.some((version) => typeof version !== 'string' || !KEY_VERSION.test(version) ||
-        typeof keyring.keys[version] !== 'string')) {
+        !(keyMaterial[version] instanceof Uint8Array) || keyMaterial[version].length !== 32)) {
     throw new Error('provider_fingerprint_keyring_invalid');
   }
-  const decoded = keyring.versions.map((version) => decodeBase64(keyring.keys[version], 'provider_fingerprint_key_invalid'));
-  if (decoded.some((bytes) => bytes.length !== 32) ||
-      decoded.some((bytes, index) => decoded.slice(0, index).some((prior) => bytesEqual(bytes, prior)))) {
+  const decoded = keyring.versions.map((version) => keyMaterial[version]);
+  if (decoded.some((bytes, index) => decoded.slice(0, index).some((prior) => bytesEqual(bytes, prior)))) {
     throw new Error('provider_fingerprint_keyring_invalid');
   }
-  return keyring;
+  return keyMaterial;
 }
 
 function hex(bytes) {
@@ -113,7 +111,7 @@ function hex(bytes) {
 }
 
 async function fingerprintCandidates(value, purpose, provider, scopeType, keyring, cryptoProvider = globalThis.crypto) {
-  assertKeyring(keyring);
+  const keyMaterial = assertKeyring(keyring);
   assertProvider(provider);
   if (typeof value !== 'string' || value.length < 1 || value.length > 1024 || /[\u0000-\u001f\u007f]/.test(value)) {
     throw new Error('provider_fingerprint_input_invalid');
@@ -130,8 +128,7 @@ async function fingerprintCandidates(value, purpose, provider, scopeType, keyrin
   ]));
   const output = [];
   for (const keyVersion of keyring.versions) {
-    const rawKey = decodeBase64(keyring.keys[keyVersion], 'provider_fingerprint_key_invalid');
-    if (rawKey.length !== 32) throw new Error('provider_fingerprint_key_invalid');
+    const rawKey = keyMaterial[keyVersion];
     let imported;
     try {
       imported = await cryptoProvider.subtle.importKey(
