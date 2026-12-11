@@ -6,6 +6,16 @@ import {
   validateVersionedRegistryRecord,
   buildRegistryIndexEntries
 } from '../cloudflare/ai-gateway/src/registry-foundation.js';
+import {
+  parseProviderFingerprintKeyring,
+  fingerprintCredential,
+  fingerprintCredentialCandidates,
+  fingerprintPrincipalScope,
+  fingerprintPrincipalScopeCandidates,
+  createProviderConnectionRecord,
+  createProviderPrincipalRecord,
+  linkProviderPrincipal
+} from '../cloudflare/ai-gateway/src/provider-identity.js';
 
 import { readFileSync } from 'node:fs';
 import assert from 'node:assert/strict';
@@ -1248,7 +1258,12 @@ const connection = (id, provider = 'openrouter') => ({
   schemaVersion: 1, type: 'providerConnection', id, provider,
   credentialFingerprint: { algorithm: 'HMAC-SHA-256', keyVersion: 'v1', value: 'b'.repeat(64) },
   encryptedCredential: { algorithm: 'AES-256-GCM', iv: 'iv', ciphertext: 'ciphertext' },
-  connectionStatus: 'unverified'
+  connectionStatus: 'unverified',
+  providerPrincipalRefs: [],
+  verificationMetadata: { source: 'owner_configured', checkedAt: null, confidence: 'low' },
+  createdAt: stamp,
+  updatedAt: stamp,
+  lastVerifiedAt: null
 });
 
 test('registry foundation declares the accepted versioned record families', () => {
@@ -1295,7 +1310,7 @@ test('quota reservations preserve explicit lifecycle and idempotency identity', 
 test('derived indexes are deterministic, deduplicated and rebuildable from canonical records', () => {
   const records = [
     connection('key-b'), connection('key-a'),
-    { schemaVersion: 1, type: 'providerPrincipal', id: 'principal-a', provider: 'openrouter', scopeType: 'account', scopeFingerprint: { algorithm: 'HMAC-SHA-256', keyVersion: 'v1', value: 'a'.repeat(64) }, identitySource: 'provider_api', confidence: 'high' },
+    { schemaVersion: 1, type: 'providerPrincipal', id: 'principal-a', provider: 'openrouter', scopeType: 'account', scopeFingerprint: { algorithm: 'HMAC-SHA-256', keyVersion: 'v1', value: 'a'.repeat(64) }, identitySource: 'provider_api', confidence: 'high', verifiedAt: stamp, createdAt: stamp, updatedAt: stamp },
     { schemaVersion: 1, type: 'providerModelDefinition', id: 'model-a', provider: 'openrouter', providerModelId: 'vendor/model', modelLifecycleStatus: 'active' },
     { schemaVersion: 1, type: 'connectionModelAccess', providerConnectionId: 'key-a', providerModelDefinitionId: 'model-a', availability: 'available' },
     { schemaVersion: 1, type: 'quotaBucketBinding', subjectType: 'providerConnection', subjectId: 'key-a', quotaBucketId: 'bucket-a' }
@@ -1394,7 +1409,8 @@ test('AIRegistry rebuilds derived indexes from canonical records without touchin
     schemaVersion: 1, type: 'providerPrincipal', id: 'rebuild-principal-a', provider: 'openrouter',
     scopeType: 'account',
     scopeFingerprint: { algorithm: 'HMAC-SHA-256', keyVersion: 'v1', value: 'c'.repeat(64) },
-    identitySource: 'provider_api', confidence: 'high'
+    identitySource: 'provider_api', confidence: 'high',
+    verifiedAt: stamp, createdAt: stamp, updatedAt: stamp
   };
   for (const record of [first, principal]) {
     const saved = await registryInternalRequest(binding, '/registry/v1/record/put', { record });
@@ -1456,4 +1472,126 @@ test('versioned registry storage RPC is not exposed as a public Worker route', a
   assert.equal(response.status, 404);
   assert.equal(response.headers.get('Access-Control-Allow-Origin'), 'https://app.example');
   assert.equal((await response.json()).error, 'route_not_found');
+});
+
+
+test('provider fingerprint keyring requires a separate versioned 256-bit HMAC key', async () => {
+  const vault = randomBytes(32).toString('base64');
+  const hmac = randomBytes(32).toString('base64');
+  const parsed = parseProviderFingerprintKeyring(JSON.stringify({ activeKeyVersion: 'v1', keys: { v1: hmac } }), vault);
+  assert.equal(parsed.algorithm, 'HMAC-SHA-256');
+  assert.equal(parsed.activeKeyVersion, 'v1');
+  assert.deepEqual(parsed.versions, ['v1']);
+  await assert.rejects(() => fingerprintCredentialCandidates('credential', 'openrouter', {
+    algorithm: 'HMAC-SHA-256', activeKeyVersion: 'v1', versions: ['v1'], keys: { v1: hmac }
+  }, webcrypto), /provider_fingerprint_keyring_invalid/);
+  assert.throws(
+    () => parseProviderFingerprintKeyring(JSON.stringify({ activeKeyVersion: 'v1', keys: { v1: vault } }), vault),
+    /provider_fingerprint_key_separation_invalid/
+  );
+  assert.throws(
+    () => parseProviderFingerprintKeyring(JSON.stringify({ activeKeyVersion: 'missing', keys: { v1: hmac } }), vault),
+    /provider_fingerprint_keyring_invalid/
+  );
+  assert.throws(
+    () => parseProviderFingerprintKeyring(JSON.stringify({ activeKeyVersion: 'v1', keys: { v1: hmac, v2: hmac } }), vault),
+    /provider_fingerprint_key_versions_not_unique/
+  );
+});
+
+test('credential and principal HMAC fingerprints are deterministic and domain-separated', async () => {
+  const vault = randomBytes(32).toString('base64');
+  const ring = parseProviderFingerprintKeyring(JSON.stringify({
+    activeKeyVersion: 'v1', keys: { v1: randomBytes(32).toString('base64') }
+  }), vault);
+  const credentialA = await fingerprintCredential('provider-secret-value-123', 'openrouter', ring, webcrypto);
+  const credentialB = await fingerprintCredential('provider-secret-value-123', 'openrouter', ring, webcrypto);
+  const differentCredential = await fingerprintCredential('different-provider-key-456', 'openrouter', ring, webcrypto);
+  const otherProvider = await fingerprintCredential('provider-secret-value-123', 'groq', ring, webcrypto);
+  const principal = await fingerprintPrincipalScope('org-private-123', 'openrouter', 'organization', ring, webcrypto);
+  const otherPrincipal = await fingerprintPrincipalScope('org-private-456', 'openrouter', 'organization', ring, webcrypto);
+  const project = await fingerprintPrincipalScope('org-private-123', 'openrouter', 'project', ring, webcrypto);
+  assert.deepEqual(credentialA, credentialB);
+  assert.notEqual(credentialA.value, differentCredential.value);
+  assert.notEqual(credentialA.value, otherProvider.value);
+  assert.notEqual(credentialA.value, principal.value);
+  assert.notEqual(principal.value, otherPrincipal.value);
+  assert.notEqual(principal.value, project.value);
+  assert.equal(credentialA.algorithm, 'HMAC-SHA-256');
+  assert.equal(credentialA.value.length, 64);
+});
+
+test('fingerprint key rotation retains old-version lookup candidates until re-indexing is complete', async () => {
+  const vault = randomBytes(32).toString('base64');
+  const oldKey = randomBytes(32).toString('base64');
+  const newKey = randomBytes(32).toString('base64');
+  const oldRing = parseProviderFingerprintKeyring(JSON.stringify({ activeKeyVersion: 'v1', keys: { v1: oldKey } }), vault);
+  const rotatingRing = parseProviderFingerprintKeyring(JSON.stringify({
+    activeKeyVersion: 'v2', keys: { v1: oldKey, v2: newKey }
+  }), vault);
+  const oldFingerprint = await fingerprintCredential('credential-rotation-test', 'openrouter', oldRing, webcrypto);
+  const candidates = await fingerprintCredentialCandidates('credential-rotation-test', 'openrouter', rotatingRing, webcrypto);
+  const active = await fingerprintCredential('credential-rotation-test', 'openrouter', rotatingRing, webcrypto);
+  assert.equal(candidates.length, 2);
+  assert.deepEqual(candidates.find((item) => item.keyVersion === 'v1'), oldFingerprint);
+  assert.equal(active.keyVersion, 'v2');
+  assert.notEqual(active.value, oldFingerprint.value);
+
+  const oldPrincipal = await fingerprintPrincipalScope('org-rotation-test', 'openrouter', 'organization', oldRing, webcrypto);
+  const principalCandidates = await fingerprintPrincipalScopeCandidates('org-rotation-test', 'openrouter', 'organization', rotatingRing, webcrypto);
+  assert.deepEqual(principalCandidates.find((item) => item.keyVersion === 'v1'), oldPrincipal);
+});
+
+test('ProviderConnection and ProviderPrincipal builders retain only encrypted credentials and scoped fingerprints', async () => {
+  const vault = randomBytes(32).toString('base64');
+  const ring = parseProviderFingerprintKeyring(JSON.stringify({
+    activeKeyVersion: 'v1', keys: { v1: randomBytes(32).toString('base64') }
+  }), vault);
+  const credential = 'provider-credential-never-store-123';
+  const credentialFingerprint = await fingerprintCredential(credential, 'openrouter', ring, webcrypto);
+  const encryptedCredential = await encryptApiKey(credential, vault, webcrypto);
+  const connectionRecord = createProviderConnectionRecord({
+    id: 'connection-a', provider: 'openrouter', encryptedCredential, credentialFingerprint, createdAt: stamp
+  });
+  assert.equal(validateVersionedRegistryRecord(connectionRecord), connectionRecord);
+  assert.deepEqual(connectionRecord.providerPrincipalRefs, []);
+  assert.equal(connectionRecord.lastVerifiedAt, null);
+  assert.equal(JSON.stringify(connectionRecord).includes(credential), false);
+
+  const rawOrganizationId = 'private-provider-organization-5678';
+  const scopeFingerprint = await fingerprintPrincipalScope(rawOrganizationId, 'openrouter', 'organization', ring, webcrypto);
+  const principalRecord = createProviderPrincipalRecord({
+    id: 'principal-a', provider: 'openrouter', scopeType: 'organization', scopeFingerprint,
+    identitySource: 'provider_api', confidence: 'high', verifiedAt: stamp, createdAt: stamp, updatedAt: stamp
+  });
+  assert.equal(validateVersionedRegistryRecord(principalRecord), principalRecord);
+  assert.equal(JSON.stringify(principalRecord).includes(rawOrganizationId), false);
+  assert.throws(() => createProviderPrincipalRecord({
+    id: 'principal-bad-source', provider: 'openrouter', scopeType: 'organization', scopeFingerprint,
+    identitySource: rawOrganizationId, confidence: 'high', verifiedAt: stamp, createdAt: stamp, updatedAt: stamp
+  }), /registry_principal_source_invalid/);
+  assert.throws(() => validateVersionedRegistryRecord({ ...principalRecord, scopeIdentifier: rawOrganizationId }), /registry_plaintext_secret_forbidden/);
+
+  const linked = linkProviderPrincipal(connectionRecord, principalRecord, '2026-12-10T12:05:00.000Z');
+  assert.deepEqual(linked.providerPrincipalRefs, ['principal-a']);
+  assert.equal(connectionRecord.providerPrincipalRefs.length, 0, 'linking returns a new record without mutating its input');
+
+  const secondCredential = 'second-provider-credential-987';
+  const secondFingerprint = await fingerprintCredential(secondCredential, 'openrouter', ring, webcrypto);
+  const secondConnection = createProviderConnectionRecord({
+    id: 'connection-b', provider: 'openrouter',
+    encryptedCredential: await encryptApiKey(secondCredential, vault, webcrypto),
+    credentialFingerprint: secondFingerprint, createdAt: stamp
+  });
+  const secondLinked = linkProviderPrincipal(secondConnection, principalRecord, '2026-12-10T12:06:00.000Z');
+  assert.notEqual(linked.id, secondLinked.id, 'different API keys remain different ProviderConnections');
+  assert.deepEqual(secondLinked.providerPrincipalRefs, ['principal-a'], 'multiple verified connections can share one ProviderPrincipal');
+  assert.notEqual(linked.credentialFingerprint.value, secondLinked.credentialFingerprint.value);
+  assert.throws(() => linkProviderPrincipal(connectionRecord, { ...principalRecord, provider: 'groq' }), /provider_principal_provider_mismatch/);
+  assert.throws(() => linkProviderPrincipal(connectionRecord, { ...principalRecord, confidence: 'low' }), /provider_principal_not_verified/);
+  assert.throws(() => linkProviderPrincipal(connectionRecord, principalRecord, '2026-12-10T11:59:59.000Z'), /provider_principal_link_timestamp_invalid/);
+  const futureVerifiedPrincipal = { ...principalRecord, verifiedAt: '2026-12-10T12:10:00.000Z', updatedAt: '2026-12-10T12:10:00.000Z' };
+  assert.throws(() => linkProviderPrincipal(connectionRecord, futureVerifiedPrincipal, '2026-12-10T12:05:00.000Z'), /provider_principal_link_timestamp_invalid/);
+  assert.throws(() => validateVersionedRegistryRecord({ ...connectionRecord, accountId: rawOrganizationId }), /registry_plaintext_secret_forbidden/);
+  assert.throws(() => validateVersionedRegistryRecord({ ...connectionRecord, unknownRawField: rawOrganizationId }), /registry_connection_field_invalid/);
 });

@@ -41,7 +41,8 @@ function assertDate(value, code = 'registry_timestamp_invalid') {
 }
 function assertFingerprint(value, code) {
   assertObject(value, code);
-  if (value.algorithm !== 'HMAC-SHA-256' || typeof value.keyVersion !== 'string' || !/^[A-Za-z0-9._-]{1,40}$/.test(value.keyVersion) || typeof value.value !== 'string' || !/^[a-f0-9]{64}$/i.test(value.value)) throw new Error(code);
+  if (Object.keys(value).some((key) => !['algorithm', 'keyVersion', 'value'].includes(key)) ||
+      value.algorithm !== 'HMAC-SHA-256' || typeof value.keyVersion !== 'string' || !/^[A-Za-z0-9._-]{1,40}$/.test(value.keyVersion) || typeof value.value !== 'string' || !/^[a-f0-9]{64}$/.test(value.value)) throw new Error(code);
   return value;
 }
 function assertNonNegativeNumber(value, code) {
@@ -66,7 +67,7 @@ export function registryRecordStorageKey(type, record) {
 export function validateVersionedRegistryRecord(record) {
   assertObject(record);
   if (record.schemaVersion !== 1 || typeof record.type !== 'string' || !Object.hasOwn(FAMILIES, record.type)) throw new Error('registry_record_schema_invalid');
-  for (const forbidden of ['apiKey', 'rawCredential', 'decryptedCredential', 'secretKey', 'accessToken']) {
+  for (const forbidden of ['apiKey', 'rawCredential', 'decryptedCredential', 'secretKey', 'accessToken', 'credential', 'rawScopeIdentifier', 'scopeIdentifier', 'scopeId', 'accountId', 'accountIdentifier', 'providerAccountId', 'organizationId', 'providerOrganizationId', 'projectId', 'providerProjectId', 'workspaceId', 'rawProviderIdentifier']) {
     if (Object.hasOwn(record, forbidden)) throw new Error('registry_plaintext_secret_forbidden');
   }
   registryRecordStorageKey(record.type, record);
@@ -76,16 +77,43 @@ export function validateVersionedRegistryRecord(record) {
       assertProvider(record.provider);
       assertFingerprint(record.credentialFingerprint, 'registry_credential_fingerprint_invalid');
       assertObject(record.encryptedCredential, 'registry_credential_envelope_invalid');
-      if (record.encryptedCredential.algorithm !== 'AES-256-GCM' || typeof record.encryptedCredential.iv !== 'string' || !record.encryptedCredential.iv || typeof record.encryptedCredential.ciphertext !== 'string' || !record.encryptedCredential.ciphertext) throw new Error('registry_credential_envelope_invalid');
+      if (Object.keys(record.encryptedCredential).some((key) => !['algorithm', 'iv', 'ciphertext'].includes(key)) || record.encryptedCredential.algorithm !== 'AES-256-GCM' || typeof record.encryptedCredential.iv !== 'string' || !record.encryptedCredential.iv || typeof record.encryptedCredential.ciphertext !== 'string' || !record.encryptedCredential.ciphertext) throw new Error('registry_credential_envelope_invalid');
+      if (Object.keys(record).some((key) => !['schemaVersion', 'type', 'id', 'provider', 'encryptedCredential', 'credentialFingerprint', 'connectionStatus', 'providerPrincipalRefs', 'verificationMetadata', 'createdAt', 'updatedAt', 'lastVerifiedAt'].includes(key))) throw new Error('registry_connection_field_invalid');
       if (typeof record.connectionStatus !== 'string' || !record.connectionStatus.trim() || record.connectionStatus.length > 40) throw new Error('registry_connection_status_invalid');
+      if (!Array.isArray(record.providerPrincipalRefs) || record.providerPrincipalRefs.length > 32 ||
+          record.providerPrincipalRefs.some((value) => typeof value !== 'string' || !SAFE_ID.test(value)) ||
+          new Set(record.providerPrincipalRefs).size !== record.providerPrincipalRefs.length) {
+        throw new Error('registry_connection_principal_refs_invalid');
+      }
+      assertObject(record.verificationMetadata, 'registry_connection_verification_metadata_invalid');
+      if (Object.keys(record.verificationMetadata).some((key) => !['source', 'checkedAt', 'confidence'].includes(key)) ||
+          !['owner_configured', 'provider_api', 'validated_metadata'].includes(record.verificationMetadata.source) ||
+          !(record.verificationMetadata.checkedAt === null || Number.isFinite(assertDate(record.verificationMetadata.checkedAt))) ||
+          !CONFIDENCE.has(record.verificationMetadata.confidence)) {
+        throw new Error('registry_connection_verification_metadata_invalid');
+      }
+      const createdAt = assertDate(record.createdAt);
+      const updatedAt = assertDate(record.updatedAt);
+      if (updatedAt < createdAt || (record.verificationMetadata.checkedAt !== null &&
+          (assertDate(record.verificationMetadata.checkedAt) < createdAt || assertDate(record.verificationMetadata.checkedAt) > updatedAt))) {
+        throw new Error('registry_connection_timestamp_invalid');
+      }
+      if (!(record.lastVerifiedAt === null || (assertDate(record.lastVerifiedAt) >= createdAt && assertDate(record.lastVerifiedAt) <= updatedAt))) {
+        throw new Error('registry_connection_timestamp_invalid');
+      }
       break;
     }
     case 'providerPrincipal':
       assertProvider(record.provider);
       if (!['account', 'organization', 'project', 'workspace', 'provider_specific'].includes(record.scopeType)) throw new Error('registry_principal_scope_invalid');
-      if (typeof record.identitySource !== 'string' || !record.identitySource) throw new Error('registry_principal_source_invalid');
+      if (Object.keys(record).some((key) => !['schemaVersion', 'type', 'id', 'provider', 'scopeType', 'scopeFingerprint', 'identitySource', 'confidence', 'verifiedAt', 'createdAt', 'updatedAt'].includes(key))) throw new Error('registry_principal_field_invalid');
+      if (!['provider_api', 'owner_verified', 'validated_metadata'].includes(record.identitySource)) throw new Error('registry_principal_source_invalid');
       if (!CONFIDENCE.has(record.confidence)) throw new Error('registry_confidence_invalid');
-      if (record.scopeFingerprint !== undefined) assertFingerprint(record.scopeFingerprint, 'registry_principal_fingerprint_invalid');
+      assertFingerprint(record.scopeFingerprint, 'registry_principal_fingerprint_invalid');
+      const principalVerifiedAt = assertDate(record.verifiedAt);
+      const principalCreatedAt = assertDate(record.createdAt);
+      const principalUpdatedAt = assertDate(record.updatedAt);
+      if (principalUpdatedAt < principalCreatedAt || principalVerifiedAt < principalCreatedAt || principalVerifiedAt > principalUpdatedAt) throw new Error('registry_principal_timestamp_invalid');
       break;
     case 'providerModelDefinition':
       assertProvider(record.provider);
