@@ -50,8 +50,7 @@ B5B remains a persistence-hardening phase. It does not add provider discovery,
 owner-facing catalog CRUD, FREE_ONLY routing admission, quota observation or
 reservation, Registry v2 migration, Durable Object migration, or deployment.
 
-See [B5B — Atomic Model Catalog and Access Storage Invariants]
-(PHASE3.13.9-B5B-ATOMIC-MODEL-CATALOG-ACCESS.md).
+See [B5B — Atomic Model Catalog and Access Storage Invariants](PHASE3.13.9-B5B-ATOMIC-MODEL-CATALOG-ACCESS.md).
 
 ## Validation
 
