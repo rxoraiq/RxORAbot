@@ -1,6 +1,6 @@
 # Phase 3.13.9-B5B — Atomic Model Catalog and Access Storage Invariants
 
-Status: Implemented locally; dedicated pull request and review required.
+Status: Merged into main through PR #23 on 2026-12-12 (merge commit `a94d2d6f63cecd6e8b08cbdd0b5c046ddfc39121`). Pre-merge CI run `48955502803` and post-merge CI run `48955797397` both completed successfully.
 Base: `4a658f10f4ed50a691553d721d83ce16bbfc6fad` (B5A merge).
 Branch: `phase-3.13.9-b5b-atomic-model-catalog-access-20261212`.
 
