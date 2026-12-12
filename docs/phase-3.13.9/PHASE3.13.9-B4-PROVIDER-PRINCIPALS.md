@@ -1,6 +1,6 @@
 # Phase 3.13.9-B4 — Owner-verified ProviderPrincipal records and links
 
-Status: Implementation candidate; review through a dedicated PR required.
+Status: Merged through PR #21 on 2026-12-12 (merge commit `94f2292cf626623a39de258f0bf84a3f1edaf860`). No deployment or production data mutation was included.
 Base: `8203db651b0b1c029e17472d404366707d2e0092` (PR #20 merge).
 
 ## Purpose

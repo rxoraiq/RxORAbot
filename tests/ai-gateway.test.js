@@ -1288,10 +1288,18 @@ test('provider connections require an encrypted credential envelope and reject p
   assert.throws(() => validateVersionedRegistryRecord({ ...connection('key-c'), apiKey: 'plaintext' }), /registry_plaintext_secret_forbidden/);
 });
 
-test('connection/model access is separate from global model definition', () => {
-  const access = { schemaVersion: 1, type: 'connectionModelAccess', providerConnectionId: 'key-a', providerModelDefinitionId: 'model-a', availability: 'unknown' };
+test('connection/model access is separate from global model definition and requires pair-scoped evidence', () => {
+  const access = {
+    schemaVersion: 1, type: 'connectionModelAccess', id: 'access-a',
+    providerConnectionId: 'key-a', providerModelDefinitionId: 'model-a', availability: 'unknown',
+    accessSource: 'unknown', entitlementStatus: 'unknown', billingEvidence: null,
+    lastDiscoveryAt: null, lastTest: null, lastTestedAt: null, accessExpiresAt: null
+  };
   assert.equal(validateVersionedRegistryRecord(access), access);
   assert.throws(() => validateVersionedRegistryRecord({ ...access, availability: 'available-ish' }), /registry_model_availability_invalid/);
+  assert.throws(() => validateVersionedRegistryRecord({ ...access, entitlementStatus: 'free_verified' }), /registry_model_billing_evidence_required/);
+  assert.throws(() => validateVersionedRegistryRecord({ ...access, availability: 'available' }), /registry_model_access_evidence_required/);
+  assert.throws(() => validateVersionedRegistryRecord({ ...access, provider: 'openrouter' }), /registry_model_access_field_invalid/);
 });
 
 test('quota observations require typed scope and explicit freshness', () => {
@@ -1312,8 +1320,19 @@ test('derived indexes are deterministic, deduplicated and rebuildable from canon
   const records = [
     connection('key-b'), connection('key-a'),
     { schemaVersion: 1, type: 'providerPrincipal', id: 'principal-a', provider: 'openrouter', scopeType: 'account', scopeFingerprint: { algorithm: 'HMAC-SHA-256', keyVersion: 'v1', value: 'a'.repeat(64) }, identitySource: 'provider_api', confidence: 'high', verifiedAt: stamp, createdAt: stamp, updatedAt: stamp },
-    { schemaVersion: 1, type: 'providerModelDefinition', id: 'model-a', provider: 'openrouter', providerModelId: 'vendor/model', modelLifecycleStatus: 'active' },
-    { schemaVersion: 1, type: 'connectionModelAccess', providerConnectionId: 'key-a', providerModelDefinitionId: 'model-a', availability: 'available' },
+    {
+      schemaVersion: 1, type: 'providerModelDefinition', id: 'model-a', provider: 'openrouter',
+      providerModelId: 'vendor/model', displayName: 'Vendor Model', discoverySource: 'public_catalog', catalogVersion: '2026-12',
+      contextLength: 128000, inputModalities: ['text'], outputModalities: ['text'], declaredCapabilities: ['textChat'],
+      capabilityEvidenceRefs: [], publicPricingEvidence: [], modelLifecycleStatus: 'active',
+      firstDiscoveredAt: stamp, lastDiscoveredAt: stamp
+    },
+    {
+      schemaVersion: 1, type: 'connectionModelAccess', id: 'access-a', providerConnectionId: 'key-a',
+      providerModelDefinitionId: 'model-a', availability: 'unknown', accessSource: 'unknown',
+      entitlementStatus: 'unknown', billingEvidence: null, lastDiscoveryAt: null, lastTest: null,
+      lastTestedAt: null, accessExpiresAt: null
+    },
     { schemaVersion: 1, type: 'quotaBucketBinding', subjectType: 'providerConnection', subjectId: 'key-a', quotaBucketId: 'bucket-a' }
   ];
   const indexes = buildRegistryIndexEntries(records);
@@ -1373,8 +1392,11 @@ test('AIRegistry record listing is bounded and uses stable startAfter pagination
     const response = await registryInternalRequest(binding, '/registry/v1/record/put', {
       record: {
         schemaVersion: 1, type: 'providerModelDefinition', id,
-        provider: 'openrouter', providerModelId: 'vendor/' + id,
-        modelLifecycleStatus: 'active'
+        provider: 'openrouter', providerModelId: 'vendor/' + id, displayName: 'Vendor ' + id,
+        discoverySource: 'public_catalog', catalogVersion: '2026-12', contextLength: null,
+        inputModalities: ['text'], outputModalities: ['text'], declaredCapabilities: ['textChat'],
+        capabilityEvidenceRefs: [], publicPricingEvidence: [], modelLifecycleStatus: 'active',
+        firstDiscoveredAt: stamp, lastDiscoveredAt: stamp
       }
     });
     assert.equal(response.status, 200);
@@ -1943,4 +1965,65 @@ test('ProviderPrincipal listing is cursor-paginated and never returns fingerprin
   assert.equal(second.status, 200);
   assert.equal(secondPayload.principals.length, 1);
   assert.equal(secondPayload.nextCursor, null);
+});
+
+
+test('ProviderModelDefinition schema keeps provider-wide catalog data separate and rejects unsupported claims', () => {
+  const definition = {
+    schemaVersion: 1, type: 'providerModelDefinition', id: 'model-schema-a', provider: 'openrouter',
+    providerModelId: 'vendor/model-v1', displayName: 'Vendor Model', discoverySource: 'public_catalog',
+    catalogVersion: '2026-12', contextLength: 128000, inputModalities: ['text', 'image'],
+    outputModalities: ['text'], declaredCapabilities: ['textChat', 'vision'], capabilityEvidenceRefs: [],
+    publicPricingEvidence: [{
+      source: 'official_provider_pricing', sourceRef: 'https://provider.example/pricing', currency: 'USD',
+      unit: 'per_million_tokens', inputPrice: 0, outputPrice: 0, checkedAt: stamp,
+      expiresAt: '2026-12-13T00:00:00.000Z'
+    }],
+    modelLifecycleStatus: 'active', firstDiscoveredAt: stamp, lastDiscoveredAt: stamp
+  };
+  assert.equal(validateVersionedRegistryRecord(definition), definition);
+  assert.equal(definition.publicPricingEvidence[0].inputPrice, 0, 'zero public price is stored as pricing evidence only');
+  assert.throws(() => validateVersionedRegistryRecord({ ...definition, providerConnectionId: 'key-a' }), /registry_model_field_invalid/);
+  assert.throws(() => validateVersionedRegistryRecord({ ...definition, declaredCapabilities: ['ArabicQuality'] }), /registry_model_declared_capabilities_invalid/);
+  assert.throws(() => validateVersionedRegistryRecord({ ...definition, inputModalities: ['text', 'text'] }), /registry_model_input_modalities_invalid/);
+  assert.throws(() => validateVersionedRegistryRecord({ ...definition, lastDiscoveredAt: '2026-12-09T00:00:00.000Z' }), /registry_model_discovery_timestamp_invalid/);
+  assert.throws(() => validateVersionedRegistryRecord({
+    ...definition, publicPricingEvidence: [{ ...definition.publicPricingEvidence[0], expiresAt: stamp }]
+  }), /registry_model_pricing_freshness_invalid/);
+});
+
+test('ConnectionModelAccess FREE_ONLY evidence must be current, high-confidence and hard-blocked', () => {
+  const base = {
+    schemaVersion: 1, type: 'connectionModelAccess', id: 'access-evidence-a',
+    providerConnectionId: 'connection-a', providerModelDefinitionId: 'model-a',
+    availability: 'available', accessSource: 'provider_api', entitlementStatus: 'free_verified',
+    billingEvidence: {
+      source: 'provider_api', planReference: 'free-plan-reference', modelIncluded: true, overageBehavior: 'hard_block',
+      quotaBucketRefs: [], checkedAt: stamp, expiresAt: '2026-12-13T00:00:00.000Z', confidence: 'high'
+    },
+    lastDiscoveryAt: stamp, lastTest: {
+      operation: 'text_chat', ok: true, checkedAt: stamp, expiresAt: '2026-12-13T00:00:00.000Z',
+      source: 'provider_api', confidence: 'high'
+    },
+    lastTestedAt: stamp, accessExpiresAt: '2026-12-13T00:00:00.000Z'
+  };
+  assert.equal(validateVersionedRegistryRecord(base), base);
+  assert.throws(() => validateVersionedRegistryRecord({
+    ...base, billingEvidence: { ...base.billingEvidence, confidence: 'medium' }
+  }), /registry_model_free_entitlement_unverified/);
+  assert.throws(() => validateVersionedRegistryRecord({
+    ...base, billingEvidence: { ...base.billingEvidence, overageBehavior: 'paid_overage' }
+  }), /registry_model_free_entitlement_unverified/);
+  assert.throws(() => validateVersionedRegistryRecord({
+    ...base, billingEvidence: { ...base.billingEvidence, source: 'official_provider_pricing', planReference: null }
+  }), /registry_model_free_entitlement_unverified/);
+  assert.throws(() => validateVersionedRegistryRecord({
+    ...base, entitlementStatus: 'free_quota_limited'
+  }), /registry_model_free_quota_scope_required/);
+  assert.throws(() => validateVersionedRegistryRecord({
+    ...base, lastTestedAt: '2026-12-10T12:01:00.000Z'
+  }), /registry_model_last_test_timestamp_invalid/);
+  assert.throws(() => validateVersionedRegistryRecord({
+    ...base, lastTest: { ...base.lastTest, operation: 'all_capabilities' }
+  }), /registry_model_last_test_invalid/);
 });
