@@ -117,6 +117,7 @@ function makeEnv(extra = {}) {
     TELEGRAM_PUBLIC_KEY_HEX: TEST_PUBLIC_KEY_HEX,
     OWNER_TELEGRAM_IDS: '123456789',
     VAULT_ENCRYPTION_KEY: vaultKey,
+    PROVIDER_FINGERPRINT_KEYRING: JSON.stringify({ activeKeyVersion: 'v1', keys: { v1: randomBytes(32).toString('base64') } }),
     AI_REGISTRY: createRegistryBinding(),
     ...extra
   };
@@ -1597,4 +1598,164 @@ test('ProviderConnection and ProviderPrincipal builders retain only encrypted cr
   assert.throws(() => linkProviderPrincipal(connectionRecord, futureVerifiedPrincipal, '2026-12-10T12:05:00.000Z'), /provider_principal_link_timestamp_invalid/);
   assert.throws(() => validateVersionedRegistryRecord({ ...connectionRecord, accountId: rawOrganizationId }), /registry_plaintext_secret_forbidden/);
   assert.throws(() => validateVersionedRegistryRecord({ ...connectionRecord, unknownRawField: rawOrganizationId }), /registry_connection_field_invalid/);
+});
+
+
+test('owner ProviderConnection workflows encrypt credentials and never expose fingerprints or ciphertext', async () => {
+  const env = makeEnv();
+  const credential = 'provider-connection-secret-alpha-123';
+  const created = await aiGatewayWorker.fetch(ownerRequest('/owner/provider-connections/save', {
+    provider: 'openrouter', apiKey: credential
+  }), env);
+  assert.equal(created.status, 200, await created.clone().text());
+  const createdPayload = await created.json();
+  const id = createdPayload.connection.id;
+  assert.equal(createdPayload.disposition, 'created');
+  assert.equal(createdPayload.connection.hasCredential, true);
+  assert.equal(JSON.stringify(createdPayload).includes(credential), false);
+  assert.equal(JSON.stringify(createdPayload).includes('ciphertext'), false);
+  assert.equal(Object.hasOwn(createdPayload.connection, 'credentialFingerprint'), false);
+
+  const stored = env.AI_REGISTRY.storage.kv.get('providerConnection:v1:' + id);
+  assert.equal(stored.encryptedCredential.algorithm, 'AES-256-GCM');
+  assert.equal(JSON.stringify(stored).includes(credential), false);
+
+  const duplicate = await aiGatewayWorker.fetch(ownerRequest('/owner/provider-connections/save', {
+    provider: 'openrouter', apiKey: credential
+  }), env);
+  assert.equal(duplicate.status, 409);
+  assert.equal((await duplicate.json()).error, 'registry_connection_fingerprint_conflict');
+
+  const listed = await aiGatewayWorker.fetch(ownerRequest('/owner/provider-connections/list', { limit: 10 }), env);
+  assert.equal(listed.status, 200);
+  const listPayload = await listed.json();
+  assert.equal(listPayload.connections.length, 1);
+  assert.equal(listPayload.connections[0].id, id);
+  assert.equal(JSON.stringify(listPayload).includes(credential), false);
+  assert.equal(JSON.stringify(listPayload).includes('ciphertext'), false);
+  assert.equal(Object.hasOwn(listPayload.connections[0], 'credentialFingerprint'), false);
+
+  const denied = await aiGatewayWorker.fetch(ownerRequest(
+    '/owner/provider-connections/list', {}, createInitData({ userId: 222222222 })
+  ), env);
+  assert.equal(denied.status, 403);
+
+  const deleted = await aiGatewayWorker.fetch(ownerRequest('/owner/provider-connections/delete', { id }), env);
+  assert.equal(deleted.status, 200);
+  assert.equal((await deleted.json()).deleted, true);
+  assert.equal(env.AI_REGISTRY.storage.kv.get('providerConnection:v1:' + id), undefined);
+});
+
+test('ProviderConnection deduplication checks retained HMAC versions atomically', async () => {
+  const oldHmac = randomBytes(32).toString('base64');
+  const newHmac = randomBytes(32).toString('base64');
+  const env = makeEnv({
+    PROVIDER_FINGERPRINT_KEYRING: JSON.stringify({ activeKeyVersion: 'v1', keys: { v1: oldHmac } })
+  });
+  const credential = 'provider-connection-rotation-secret-789';
+  const first = await aiGatewayWorker.fetch(ownerRequest('/owner/provider-connections/save', {
+    provider: 'groq', apiKey: credential
+  }), env);
+  assert.equal(first.status, 200, await first.clone().text());
+
+  env.PROVIDER_FINGERPRINT_KEYRING = JSON.stringify({
+    activeKeyVersion: 'v2', keys: { v2: newHmac }
+  });
+  const missingRetainedVersion = await aiGatewayWorker.fetch(ownerRequest('/owner/provider-connections/save', {
+    provider: 'groq', apiKey: 'provider-connection-distinct-secret-456'
+  }), env);
+  assert.equal(missingRetainedVersion.status, 409);
+  assert.equal((await missingRetainedVersion.json()).error, 'registry_connection_fingerprint_key_version_missing');
+  assert.equal([...env.AI_REGISTRY.storage.kv.list({ prefix: 'providerConnection:v1:', limit: 10 })].length, 1);
+
+  env.PROVIDER_FINGERPRINT_KEYRING = JSON.stringify({
+    activeKeyVersion: 'v2', keys: { v1: oldHmac, v2: newHmac }
+  });
+  const duplicateAfterRotation = await aiGatewayWorker.fetch(ownerRequest('/owner/provider-connections/save', {
+    provider: 'groq', apiKey: credential
+  }), env);
+  assert.equal(duplicateAfterRotation.status, 409);
+  assert.equal((await duplicateAfterRotation.json()).error, 'registry_connection_fingerprint_conflict');
+
+  const sameSecretOtherProvider = await aiGatewayWorker.fetch(ownerRequest('/owner/provider-connections/save', {
+    provider: 'openrouter', apiKey: credential
+  }), env);
+  assert.equal(sameSecretOtherProvider.status, 200, await sameSecretOtherProvider.clone().text());
+  assert.notEqual((await first.json()).connection.id, (await sameSecretOtherProvider.json()).connection.id);
+});
+
+test('changing a ProviderConnection credential clears principal links and provider identity is immutable', async () => {
+  const env = makeEnv();
+  const create = await aiGatewayWorker.fetch(ownerRequest('/owner/provider-connections/save', {
+    provider: 'openrouter', apiKey: 'provider-connection-before-update-123'
+  }), env);
+  assert.equal(create.status, 200, await create.clone().text());
+  const createdPayload = await create.json();
+  const id = createdPayload.connection.id;
+  const storedKey = 'providerConnection:v1:' + id;
+  const current = env.AI_REGISTRY.storage.kv.get(storedKey);
+  current.providerPrincipalRefs = ['principal-linked-a'];
+  const seeded = await registryInternalRequest(env.AI_REGISTRY, '/registry/v1/record/put', { record: current });
+  assert.equal(seeded.status, 200);
+
+  const updated = await aiGatewayWorker.fetch(ownerRequest('/owner/provider-connections/save', {
+    id, provider: 'openrouter', apiKey: 'provider-connection-after-update-456'
+  }), env);
+  assert.equal(updated.status, 200, await updated.clone().text());
+  const updatedRecord = env.AI_REGISTRY.storage.kv.get(storedKey);
+  assert.deepEqual(updatedRecord.providerPrincipalRefs, []);
+  assert.equal(updatedRecord.createdAt, current.createdAt);
+  assert.ok(Date.parse(updatedRecord.updatedAt) > Date.parse(current.updatedAt));
+
+  const staleKeyring = parseProviderFingerprintKeyring(env.PROVIDER_FINGERPRINT_KEYRING, vaultKey);
+  const staleCredential = 'provider-connection-stale-write-999';
+  const staleCandidates = await fingerprintCredentialCandidates(staleCredential, 'openrouter', staleKeyring, webcrypto);
+  const staleRecord = createProviderConnectionRecord({
+    id, provider: 'openrouter', encryptedCredential: await encryptApiKey(staleCredential, vaultKey, webcrypto),
+    credentialFingerprint: staleCandidates.find((item) => item.keyVersion === staleKeyring.activeKeyVersion),
+    createdAt: current.createdAt
+  });
+  staleRecord.updatedAt = new Date(Date.now() + 1000).toISOString();
+  const staleWrite = await registryInternalRequest(env.AI_REGISTRY, '/registry/v1/provider-connection/upsert', {
+    record: staleRecord, fingerprintCandidates: staleCandidates, expectedUpdatedAt: current.updatedAt
+  });
+  assert.equal(staleWrite.status, 409);
+  assert.equal((await staleWrite.json()).error, 'registry_connection_write_conflict');
+
+  const providerChange = await aiGatewayWorker.fetch(ownerRequest('/owner/provider-connections/save', {
+    id, provider: 'groq', apiKey: 'provider-connection-change-provider-789'
+  }), env);
+  assert.equal(providerChange.status, 409);
+  assert.equal((await providerChange.json()).error, 'provider_connection_provider_immutable');
+});
+
+test('ProviderConnection list pagination is bounded and keyring configuration fails closed', async () => {
+  const env = makeEnv();
+  for (const [provider, apiKey] of [
+    ['openrouter', 'provider-connection-page-a-123'],
+    ['groq', 'provider-connection-page-b-456'],
+    ['deepseek', 'provider-connection-page-c-789']
+  ]) {
+    const saved = await aiGatewayWorker.fetch(ownerRequest('/owner/provider-connections/save', { provider, apiKey }), env);
+    assert.equal(saved.status, 200, await saved.clone().text());
+  }
+  const first = await aiGatewayWorker.fetch(ownerRequest('/owner/provider-connections/list', { limit: 2 }), env);
+  const firstPayload = await first.json();
+  assert.equal(first.status, 200);
+  assert.equal(firstPayload.connections.length, 2);
+  assert.equal(typeof firstPayload.nextCursor, 'string');
+  const second = await aiGatewayWorker.fetch(ownerRequest('/owner/provider-connections/list', {
+    limit: 2, cursor: firstPayload.nextCursor
+  }), env);
+  const secondPayload = await second.json();
+  assert.equal(second.status, 200);
+  assert.equal(secondPayload.connections.length, 1);
+  assert.equal(secondPayload.nextCursor, null);
+
+  const noKeyring = makeEnv({ PROVIDER_FINGERPRINT_KEYRING: undefined });
+  const blocked = await aiGatewayWorker.fetch(ownerRequest('/owner/provider-connections/save', {
+    provider: 'openrouter', apiKey: 'provider-connection-secret-123'
+  }), noKeyring);
+  assert.equal(blocked.status, 503);
+  assert.equal((await blocked.json()).error, 'provider_fingerprint_keyring_not_configured');
 });

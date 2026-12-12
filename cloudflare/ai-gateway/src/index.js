@@ -21,6 +21,12 @@ import {
   buildRegistryIndexEntries
 } from './registry-foundation.js';
 
+import {
+  parseProviderFingerprintKeyring,
+  fingerprintCredentialCandidates,
+  createProviderConnectionRecord
+} from './provider-identity.js';
+
 const MAX_BODY_BYTES = 24 * 1024;
 const MAX_PROVIDER_RESPONSE_BYTES = 96 * 1024;
 const TEST_TIMEOUT_MS = 20_000;
@@ -681,9 +687,146 @@ async function handleChatConsentRevoke(request, env, cors) {
   return jsonResponse(200, { revoked: true }, cors);
 }
 
+
+const PROVIDER_CONNECTION_ID = /^[A-Za-z0-9][A-Za-z0-9._-]{0,99}$/;
+
+function assertProviderConnectionBody(body, allowedKeys) {
+  if (!body || typeof body !== 'object' || Array.isArray(body) ||
+      Object.keys(body).some((key) => !allowedKeys.includes(key))) {
+    throw new Error('provider_connection_input_invalid');
+  }
+}
+
+function publicProviderConnection(record) {
+  return {
+    id: record.id,
+    provider: record.provider,
+    connectionStatus: record.connectionStatus,
+    providerPrincipalRefs: [...record.providerPrincipalRefs],
+    verificationMetadata: {
+      source: record.verificationMetadata.source,
+      checkedAt: record.verificationMetadata.checkedAt,
+      confidence: record.verificationMetadata.confidence
+    },
+    createdAt: record.createdAt,
+    updatedAt: record.updatedAt,
+    lastVerifiedAt: record.lastVerifiedAt,
+    hasCredential: true
+  };
+}
+
+async function providerConnectionRegistryRequest(env, path, body) {
+  const stub = getRegistryStub(env);
+  const response = await stub.fetch('https://registry.internal' + path, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(body)
+  });
+  const payload = await response.json().catch(() => ({}));
+  if (!response.ok) {
+    throw new Error(typeof payload.error === 'string' ? payload.error : 'provider_connection_storage_unavailable');
+  }
+  return payload;
+}
+
+async function readProviderConnection(env, id) {
+  const payload = await providerConnectionRegistryRequest(env, '/registry/v1/record/get', {
+    type: 'providerConnection', identity: { id }
+  });
+  return payload.found ? payload.record : null;
+}
+
+async function handleOwnerProviderConnectionRoute(path, body, env) {
+  if (path === '/owner/provider-connections/list') {
+    assertProviderConnectionBody(body, ['limit', 'cursor']);
+    const limit = body.limit === undefined ? 50 : body.limit;
+    if (!Number.isSafeInteger(limit) || limit < 1 || limit > 100) throw new Error('provider_connection_page_limit_invalid');
+    if (body.cursor !== undefined && body.cursor !== null &&
+        (typeof body.cursor !== 'string' || !body.cursor.startsWith('providerConnection:v1:') || body.cursor.length > 400)) {
+      throw new Error('provider_connection_cursor_invalid');
+    }
+    const page = await providerConnectionRegistryRequest(env, '/registry/v1/records/list', {
+      type: 'providerConnection', limit, cursor: body.cursor ?? null
+    });
+    return jsonResponse(200, {
+      connections: page.records.map(publicProviderConnection),
+      nextCursor: page.nextCursor
+    });
+  }
+
+  if (path === '/owner/provider-connections/save') {
+    assertProviderConnectionBody(body, ['id', 'provider', 'apiKey']);
+    const provider = typeof body.provider === 'string' ? body.provider.trim() : '';
+    if (!Object.hasOwn(PROVIDERS, provider)) throw new Error('provider_not_supported');
+    const apiKey = typeof body.apiKey === 'string' ? body.apiKey.trim() : '';
+    if (apiKey.length < 8 || apiKey.length > 1024 || /[\r\n]/.test(apiKey)) throw new Error('api_key_invalid');
+    if (body.id !== undefined && (typeof body.id !== 'string' || !PROVIDER_CONNECTION_ID.test(body.id))) {
+      throw new Error('provider_connection_id_invalid');
+    }
+    if (!env.VAULT_ENCRYPTION_KEY) throw new Error('vault_encryption_key_not_configured');
+    if (!env.PROVIDER_FINGERPRINT_KEYRING) throw new Error('provider_fingerprint_keyring_not_configured');
+
+    const existing = body.id ? await readProviderConnection(env, body.id) : null;
+    if (body.id && !existing) throw new Error('provider_connection_not_found');
+    if (existing && existing.provider !== provider) throw new Error('provider_connection_provider_immutable');
+
+    const keyring = parseProviderFingerprintKeyring(String(env.PROVIDER_FINGERPRINT_KEYRING), env.VAULT_ENCRYPTION_KEY);
+    const fingerprintCandidates = await fingerprintCredentialCandidates(apiKey, provider, keyring);
+    const activeFingerprint = fingerprintCandidates.find((item) => item.keyVersion === keyring.activeKeyVersion);
+    if (!activeFingerprint) throw new Error('provider_fingerprint_keyring_invalid');
+
+    if (existing && fingerprintCandidates.some((item) =>
+      item.keyVersion === existing.credentialFingerprint.keyVersion && item.value === existing.credentialFingerprint.value
+    )) {
+      return jsonResponse(200, {
+        saved: false,
+        disposition: 'unchanged',
+        connection: publicProviderConnection(existing)
+      });
+    }
+
+    const now = new Date(Math.max(Date.now(), existing ? Date.parse(existing.updatedAt) + 1 : 0)).toISOString();
+    const encryptedCredential = await encryptApiKey(apiKey, env.VAULT_ENCRYPTION_KEY);
+    const record = createProviderConnectionRecord({
+      id: existing?.id || crypto.randomUUID(),
+      provider,
+      encryptedCredential,
+      credentialFingerprint: activeFingerprint,
+      createdAt: existing?.createdAt || now
+    });
+    // A changed credential invalidates all previously attached provider principals.
+    record.providerPrincipalRefs = [];
+    record.updatedAt = now;
+    const saved = await providerConnectionRegistryRequest(env, '/registry/v1/provider-connection/upsert', {
+      record,
+      fingerprintCandidates,
+      expectedUpdatedAt: existing?.updatedAt ?? null
+    });
+    return jsonResponse(200, {
+      saved: true,
+      disposition: saved.disposition,
+      connection: publicProviderConnection(record)
+    });
+  }
+
+  if (path === '/owner/provider-connections/delete') {
+    assertProviderConnectionBody(body, ['id']);
+    if (typeof body.id !== 'string' || !PROVIDER_CONNECTION_ID.test(body.id)) throw new Error('provider_connection_id_invalid');
+    const existing = await readProviderConnection(env, body.id);
+    if (!existing) throw new Error('provider_connection_not_found');
+    await providerConnectionRegistryRequest(env, '/registry/v1/record/delete', {
+      type: 'providerConnection', identity: { id: body.id }
+    });
+    return jsonResponse(200, { deleted: true, id: body.id });
+  }
+
+  return jsonResponse(404, { error: 'route_not_found' });
+}
+
 async function handleOwnerRoute(path, request, env) {
   await authorizeOwner(request, env);
   const body = await readJsonBody(request);
+  if (path.startsWith('/owner/provider-connections/')) return handleOwnerProviderConnectionRoute(path, body, env);
   const registry = await loadRegistry(env);
 
   if (path === '/owner/models/list') return jsonResponse(200, publicList(registry));
@@ -864,12 +1007,36 @@ async function readRegistryInternalBody(request) {
   }
 }
 
+
+function validateProviderConnectionFingerprintCandidates(record, candidates) {
+  if (!Array.isArray(candidates) || candidates.length < 1 || candidates.length > 8) {
+    throw new Error('registry_connection_fingerprint_candidates_invalid');
+  }
+  const versions = new Set();
+  for (const candidate of candidates) {
+    if (!candidate || typeof candidate !== 'object' || Array.isArray(candidate) ||
+        Object.keys(candidate).some((key) => !['algorithm', 'keyVersion', 'value'].includes(key)) ||
+        candidate.algorithm !== 'HMAC-SHA-256' || typeof candidate.keyVersion !== 'string' ||
+        !/^[A-Za-z0-9._-]{1,40}$/.test(candidate.keyVersion) ||
+        typeof candidate.value !== 'string' || !/^[a-f0-9]{64}$/.test(candidate.value) ||
+        versions.has(candidate.keyVersion)) {
+      throw new Error('registry_connection_fingerprint_candidates_invalid');
+    }
+    versions.add(candidate.keyVersion);
+  }
+  const current = record.credentialFingerprint;
+  if (!candidates.some((candidate) =>
+    candidate.keyVersion === current.keyVersion && candidate.value === current.value
+  )) throw new Error('registry_connection_fingerprint_candidates_invalid');
+  return candidates;
+}
+
 function registryInternalError(error) {
   const raw = String(error?.message || 'registry_operation_failed');
   const code = /^registry_[a-z0-9_]+$/.test(raw) ? raw : 'registry_operation_failed';
   const status = code === 'registry_rebuild_limit_exceeded' ? 413
     : code === 'registry_storage_list_unavailable' ? 503
-      : ['registry_index_corrupt', 'registry_record_key_mismatch'].includes(code) ? 409
+      : ['registry_index_corrupt', 'registry_record_key_mismatch', 'registry_connection_fingerprint_conflict', 'registry_connection_write_conflict'].includes(code) ? 409
         : 400;
   return jsonResponse(status, { error: code });
 }
@@ -955,6 +1122,61 @@ export class AIRegistry {
 
   async fetch(request) {
     const url = new URL(request.url);
+    if (url.pathname === '/registry/v1/provider-connection/upsert' && request.method === 'POST') {
+      const body = await readRegistryInternalBody(request);
+      if (!body || Object.keys(body).some((key) => !['record', 'fingerprintCandidates', 'expectedUpdatedAt'].includes(key)) ||
+          !Object.hasOwn(body, 'expectedUpdatedAt') ||
+          !(body.expectedUpdatedAt === null || (typeof body.expectedUpdatedAt === 'string' && Number.isFinite(Date.parse(body.expectedUpdatedAt))))) {
+        return jsonResponse(400, { error: 'invalid_json' });
+      }
+      try {
+        const record = validateVersionedRegistryRecord(body.record);
+        if (record.type !== 'providerConnection') throw new Error('registry_record_type_invalid');
+        const candidates = validateProviderConnectionFingerprintCandidates(record, body.fingerprintCandidates);
+        const key = registryRecordStorageKey('providerConnection', record);
+        const kv = this.ctx.storage.kv;
+        const outcome = this.ctx.storage.transactionSync(() => {
+          const entries = listRegistryStorageEntries(kv, {
+            prefix: registryRecordStoragePrefix('providerConnection'),
+            limit: MAX_REGISTRY_STORAGE_RECORDS + 1
+          });
+          if (entries.length > MAX_REGISTRY_STORAGE_RECORDS) throw new Error('registry_rebuild_limit_exceeded');
+          const previousRaw = kv.get(key);
+          const previous = previousRaw === undefined
+            ? null
+            : validateStoredRegistryRecord(key, 'providerConnection', previousRaw);
+          const expectedMatches = body.expectedUpdatedAt === null
+            ? previous === null
+            : previous !== null && previous.updatedAt === body.expectedUpdatedAt;
+          if (!expectedMatches) return { conflict: true };
+
+          const candidateVersions = new Set(candidates.map((candidate) => candidate.keyVersion));
+          for (const [existingKey, existingValue] of entries) {
+            const existing = validateStoredRegistryRecord(existingKey, 'providerConnection', existingValue);
+            if (existingKey === key || existing.provider !== record.provider) continue;
+            if (!candidateVersions.has(existing.credentialFingerprint.keyVersion)) {
+              return { keyVersionMissing: true };
+            }
+            const duplicate = candidates.some((candidate) =>
+              candidate.keyVersion === existing.credentialFingerprint.keyVersion &&
+              candidate.value === existing.credentialFingerprint.value
+            );
+            if (duplicate) return { duplicate: true };
+          }
+
+          updateRegistryRecordIndexes(kv, previous, record);
+          kv.put(key, record);
+          return { duplicate: false, disposition: previous ? 'updated' : 'created' };
+        });
+        if (outcome.keyVersionMissing) return jsonResponse(409, { error: 'registry_connection_fingerprint_key_version_missing' });
+        if (outcome.duplicate) return jsonResponse(409, { error: 'registry_connection_fingerprint_conflict' });
+        if (outcome.conflict) return jsonResponse(409, { error: 'registry_connection_write_conflict' });
+        return jsonResponse(200, { saved: true, disposition: outcome.disposition, key });
+      } catch (error) {
+        return registryInternalError(error);
+      }
+    }
+
     if (url.pathname === '/registry/v1/record/get' && request.method === 'POST') {
       const body = await readRegistryInternalBody(request);
       if (!body) return jsonResponse(400, { error: 'invalid_json' });
@@ -1196,7 +1418,11 @@ export default {
       const status = message === 'owner_access_denied' || message === 'origin_not_allowed' ? 403
         : authErrors.has(message) ? 401
           : message === 'all_providers_rate_limited' ? 429
-          : message === 'model_not_found' ? 404
+          : message === 'model_not_found' || message === 'provider_connection_not_found' ? 404
+          : ['provider_connection_provider_immutable', 'registry_connection_fingerprint_conflict', 'registry_connection_fingerprint_key_version_missing', 'registry_connection_write_conflict', 'registry_index_corrupt', 'registry_record_key_mismatch', 'registry_write_conflict'].includes(message) ? 409
+          : ['provider_fingerprint_keyring_not_configured', 'provider_fingerprint_keyring_invalid', 'provider_fingerprint_crypto_unavailable', 'provider_connection_storage_unavailable', 'vault_encryption_key_not_configured', 'registry_storage_list_unavailable'].includes(message) ? 503
+          : message === 'registry_rebuild_limit_exceeded' ? 413
+          : message === 'provider_not_supported' ? 400
             : message === 'content_type_must_be_json' ? 415
               : message.includes('limit_reached') || message.includes('rate_limited') ? 429
                 : message === 'cloudflare_account_id_not_configured' || message === 'free_model_unavailable' || message === 'ai_providers_unavailable' || message.startsWith('provider_http_') ? 503
@@ -1207,6 +1433,15 @@ export default {
                           : 500;
       const safeCodes = new Set([
         'gateway_auth_not_configured', 'owner_access_denied', 'telegram_init_data_missing_or_invalid',
+        'provider_connection_input_invalid', 'provider_connection_id_invalid', 'provider_connection_page_limit_invalid',
+        'provider_connection_cursor_invalid', 'provider_connection_not_found', 'provider_connection_provider_immutable',
+        'provider_connection_storage_unavailable', 'provider_fingerprint_keyring_not_configured',
+        'provider_fingerprint_keyring_invalid', 'provider_fingerprint_vault_key_invalid', 'provider_fingerprint_key_invalid',
+        'provider_fingerprint_key_separation_invalid', 'provider_fingerprint_key_versions_not_unique',
+        'provider_fingerprint_crypto_unavailable', 'provider_fingerprint_input_invalid',
+        'registry_connection_fingerprint_conflict', 'registry_connection_fingerprint_key_version_missing', 'registry_connection_fingerprint_candidates_invalid',
+        'registry_connection_write_conflict', 'registry_index_corrupt', 'registry_record_key_mismatch', 'registry_rebuild_limit_exceeded',
+        'registry_storage_list_unavailable',
         'telegram_init_data_invalid', 'telegram_init_data_duplicate_fields', 'telegram_hash_missing',
         'telegram_signature_missing', 'telegram_signature_invalid', 'telegram_signature_validation_unavailable',
         'telegram_bot_id_not_configured', 'telegram_auth_date_invalid', 'telegram_auth_date_in_future',
