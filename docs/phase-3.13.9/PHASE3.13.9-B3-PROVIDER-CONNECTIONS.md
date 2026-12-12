@@ -21,6 +21,7 @@ All routes call authorizeOwner before processing. Provider URLs remain fixed in 
 - A dedicated PROVIDER_FINGERPRINT_KEYRING is required at request time and must remain independent of VAULT_ENCRYPTION_KEY.
 - The Worker calculates active and retained-version credential fingerprint candidates.
 - The same provider + exact credential is rejected as a duplicate even when its stored fingerprint uses a retained older key version.
+- Before creating/updating a connection, the transaction fails closed if another same-provider connection uses a fingerprint key version missing from the submitted keyring; restore that key version or complete and verify re-indexing before removing it.
 - Duplicate detection and record/index writes occur in one synchronous Durable Object transaction; the connection collection is bounded by the existing 5,000-record registry safety limit.
 - Replacing a credential preserves the connection ID and creation time, but clears principal references because the new credential has not been re-verified.
 - Connection updates use an expected updatedAt check inside the same transaction to reject stale concurrent writes instead of silently overwriting a newer credential.

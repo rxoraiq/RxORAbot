@@ -1659,6 +1659,16 @@ test('ProviderConnection deduplication checks retained HMAC versions atomically'
   assert.equal(first.status, 200, await first.clone().text());
 
   env.PROVIDER_FINGERPRINT_KEYRING = JSON.stringify({
+    activeKeyVersion: 'v2', keys: { v2: newHmac }
+  });
+  const missingRetainedVersion = await aiGatewayWorker.fetch(ownerRequest('/owner/provider-connections/save', {
+    provider: 'groq', apiKey: 'provider-connection-distinct-secret-456'
+  }), env);
+  assert.equal(missingRetainedVersion.status, 409);
+  assert.equal((await missingRetainedVersion.json()).error, 'registry_connection_fingerprint_key_version_missing');
+  assert.equal([...env.AI_REGISTRY.storage.kv.list({ prefix: 'providerConnection:v1:', limit: 10 })].length, 1);
+
+  env.PROVIDER_FINGERPRINT_KEYRING = JSON.stringify({
     activeKeyVersion: 'v2', keys: { v1: oldHmac, v2: newHmac }
   });
   const duplicateAfterRotation = await aiGatewayWorker.fetch(ownerRequest('/owner/provider-connections/save', {

@@ -1150,9 +1150,13 @@ export class AIRegistry {
             : previous !== null && previous.updatedAt === body.expectedUpdatedAt;
           if (!expectedMatches) return { conflict: true };
 
+          const candidateVersions = new Set(candidates.map((candidate) => candidate.keyVersion));
           for (const [existingKey, existingValue] of entries) {
             const existing = validateStoredRegistryRecord(existingKey, 'providerConnection', existingValue);
             if (existingKey === key || existing.provider !== record.provider) continue;
+            if (!candidateVersions.has(existing.credentialFingerprint.keyVersion)) {
+              return { keyVersionMissing: true };
+            }
             const duplicate = candidates.some((candidate) =>
               candidate.keyVersion === existing.credentialFingerprint.keyVersion &&
               candidate.value === existing.credentialFingerprint.value
@@ -1164,6 +1168,7 @@ export class AIRegistry {
           kv.put(key, record);
           return { duplicate: false, disposition: previous ? 'updated' : 'created' };
         });
+        if (outcome.keyVersionMissing) return jsonResponse(409, { error: 'registry_connection_fingerprint_key_version_missing' });
         if (outcome.duplicate) return jsonResponse(409, { error: 'registry_connection_fingerprint_conflict' });
         if (outcome.conflict) return jsonResponse(409, { error: 'registry_connection_write_conflict' });
         return jsonResponse(200, { saved: true, disposition: outcome.disposition, key });
@@ -1414,7 +1419,7 @@ export default {
         : authErrors.has(message) ? 401
           : message === 'all_providers_rate_limited' ? 429
           : message === 'model_not_found' || message === 'provider_connection_not_found' ? 404
-          : ['provider_connection_provider_immutable', 'registry_connection_fingerprint_conflict', 'registry_connection_write_conflict', 'registry_index_corrupt', 'registry_record_key_mismatch', 'registry_write_conflict'].includes(message) ? 409
+          : ['provider_connection_provider_immutable', 'registry_connection_fingerprint_conflict', 'registry_connection_fingerprint_key_version_missing', 'registry_connection_write_conflict', 'registry_index_corrupt', 'registry_record_key_mismatch', 'registry_write_conflict'].includes(message) ? 409
           : ['provider_fingerprint_keyring_not_configured', 'provider_fingerprint_keyring_invalid', 'provider_fingerprint_crypto_unavailable', 'provider_connection_storage_unavailable', 'vault_encryption_key_not_configured', 'registry_storage_list_unavailable'].includes(message) ? 503
           : message === 'registry_rebuild_limit_exceeded' ? 413
           : message === 'provider_not_supported' ? 400
@@ -1434,7 +1439,7 @@ export default {
         'provider_fingerprint_keyring_invalid', 'provider_fingerprint_vault_key_invalid', 'provider_fingerprint_key_invalid',
         'provider_fingerprint_key_separation_invalid', 'provider_fingerprint_key_versions_not_unique',
         'provider_fingerprint_crypto_unavailable', 'provider_fingerprint_input_invalid',
-        'registry_connection_fingerprint_conflict', 'registry_connection_fingerprint_candidates_invalid',
+        'registry_connection_fingerprint_conflict', 'registry_connection_fingerprint_key_version_missing', 'registry_connection_fingerprint_candidates_invalid',
         'registry_connection_write_conflict', 'registry_index_corrupt', 'registry_record_key_mismatch', 'registry_rebuild_limit_exceeded',
         'registry_storage_list_unavailable',
         'telegram_init_data_invalid', 'telegram_init_data_duplicate_fields', 'telegram_hash_missing',
