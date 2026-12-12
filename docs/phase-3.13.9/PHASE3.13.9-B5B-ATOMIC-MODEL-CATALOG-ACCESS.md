@@ -37,6 +37,15 @@ The checks execute inside the same `transactionSync()` as index updates and the 
 
 No cascade deletion is performed. This avoids silently removing access records and makes relationship cleanup explicit.
 
+## ConnectionModelAccess identity and typed quota references
+
+- A `ConnectionModelAccess.id` is globally unique across access records and immutable after creation, even though its canonical storage key is the connection/model pair.
+- The stable ID is retained because typed `QuotaBucketBinding.subjectId` and `ProviderQuota.scopeRef.id` values may refer to a connection/model access record.
+- A typed `QuotaBucketBinding` with `subjectType: connectionModelAccess` must reference an existing access ID.
+- A `ProviderQuota` with `scopeRef.type: connectionModelAccess` must reference an existing access ID, and its provider must match the provider of the linked connection and model.
+- Deletion of a connection/model access record is rejected while either a typed quota-bucket binding or provider-quota scope references its ID.
+- Remove those dependent references explicitly before deleting the access record. No quota calculations, observations, reservations, or routing decisions are added by these guards.
+
 ## Scope and non-goals
 
 This phase hardens internal registry persistence. It adds no owner-facing CRUD routes, model discovery, provider API calls, catalog synchronization, routing changes, FREE_ONLY admission, quota observation or reservation, user-interface integration, secret changes, Registry v2 migration, Durable Object migration, production writes, or deployment.

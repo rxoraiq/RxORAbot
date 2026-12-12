@@ -1178,7 +1178,14 @@ function registryInternalError(error) {
     'registry_model_access_provider_mismatch',
     'registry_model_access_references_connection',
     'registry_model_access_references_model',
-    'registry_model_access_provider_immutable'
+    'registry_model_access_provider_immutable',
+    'registry_model_access_identity_conflict',
+    'registry_model_access_identity_immutable',
+    'registry_model_access_references_quota_binding',
+    'registry_model_access_references_provider_quota',
+    'registry_model_access_quota_binding_subject_not_found',
+    'registry_model_access_provider_quota_scope_not_found',
+    'registry_model_access_provider_quota_provider_mismatch'
   ]);
   const status = code === 'registry_rebuild_limit_exceeded' ? 413
     : code === 'registry_storage_list_unavailable' ? 503
@@ -1269,7 +1276,126 @@ function assertConnectionModelAccessReferences(kv, access) {
   }
 }
 
+function assertUniqueConnectionModelAccessId(kv, access, accessKey) {
+  const entries = listRegistryStorageEntries(kv, {
+    prefix: registryRecordStoragePrefix('connectionModelAccess'),
+    limit: MAX_REGISTRY_STORAGE_RECORDS + 1
+  });
+
+  if (entries.length > MAX_REGISTRY_STORAGE_RECORDS) {
+    throw new Error('registry_rebuild_limit_exceeded');
+  }
+
+  for (const [existingKey, existingValue] of entries) {
+    const existing = validateStoredRegistryRecord(
+      existingKey, 'connectionModelAccess', existingValue
+    );
+
+    if (existingKey !== accessKey && existing.id === access.id) {
+      throw new Error('registry_model_access_identity_conflict');
+    }
+  }
+}
+
+function findConnectionModelAccessById(kv, accessId) {
+  const entries = listRegistryStorageEntries(kv, {
+    prefix: registryRecordStoragePrefix('connectionModelAccess'),
+    limit: MAX_REGISTRY_STORAGE_RECORDS + 1
+  });
+
+  if (entries.length > MAX_REGISTRY_STORAGE_RECORDS) {
+    throw new Error('registry_rebuild_limit_exceeded');
+  }
+
+  let found = null;
+
+  for (const [key, value] of entries) {
+    const access = validateStoredRegistryRecord(
+      key, 'connectionModelAccess', value
+    );
+
+    if (access.id === accessId) {
+      if (found) {
+        throw new Error('registry_model_access_identity_conflict');
+      }
+      found = access;
+    }
+  }
+
+  return found;
+}
+
+function assertQuotaBucketBindingSubjectReferences(kv, binding) {
+  if (binding.subjectType !== 'connectionModelAccess') return;
+
+  const access = findConnectionModelAccessById(kv, binding.subjectId);
+
+  if (!access) {
+    throw new Error('registry_model_access_quota_binding_subject_not_found');
+  }
+}
+
+function assertProviderQuotaScopeReferences(kv, quota) {
+  if (quota.scopeRef?.type !== 'connectionModelAccess') return;
+
+  const access = findConnectionModelAccessById(kv, quota.scopeRef.id);
+
+  if (!access) {
+    throw new Error('registry_model_access_provider_quota_scope_not_found');
+  }
+
+  const connectionKey = registryRecordStorageKey(
+    'providerConnection', { id: access.providerConnectionId }
+  );
+  const modelKey = registryRecordStorageKey(
+    'providerModelDefinition', { id: access.providerModelDefinitionId }
+  );
+
+  const connectionRaw = kv.get(connectionKey);
+  const modelRaw = kv.get(modelKey);
+
+  if (connectionRaw === undefined) {
+    throw new Error('registry_model_access_connection_not_found');
+  }
+
+  if (modelRaw === undefined) {
+    throw new Error('registry_model_access_model_not_found');
+  }
+
+  const connection = validateStoredRegistryRecord(
+    connectionKey, 'providerConnection', connectionRaw
+  );
+  const model = validateStoredRegistryRecord(
+    modelKey, 'providerModelDefinition', modelRaw
+  );
+
+  if (connection.provider !== model.provider ||
+      model.provider !== quota.provider) {
+    throw new Error('registry_model_access_provider_quota_provider_mismatch');
+  }
+}
+
 function assertNoConnectionModelAccessDependents(kv, record) {
+  if (record.type === 'connectionModelAccess') {
+    const bindings = listValidatedRegistryRecords(kv, 'quotaBucketBinding');
+    if (bindings.some((binding) =>
+      binding.subjectType === 'connectionModelAccess' &&
+      binding.subjectId === record.id
+    )) {
+      throw new Error('registry_model_access_references_quota_binding');
+    }
+
+    const quotas = listValidatedRegistryRecords(kv, 'providerQuota');
+    if (quotas.some((quota) =>
+      quota.scopeRef?.type === 'connectionModelAccess' &&
+      quota.scopeRef.id === record.id
+    )) {
+      throw new Error('registry_model_access_references_provider_quota');
+    }
+
+    return;
+  }
+
   if (record.type !== 'providerConnection' &&
       record.type !== 'providerModelDefinition') return;
 
@@ -1555,7 +1681,19 @@ export class AIRegistry {
           }
 
           if (record.type === 'connectionModelAccess') {
+            if (previous && previous.id !== record.id) {
+              throw new Error('registry_model_access_identity_immutable');
+            }
+            assertUniqueConnectionModelAccessId(kv, record, key);
             assertConnectionModelAccessReferences(kv, record);
+          }
+
+          if (record.type === 'quotaBucketBinding') {
+            assertQuotaBucketBindingSubjectReferences(kv, record);
+          }
+
+          if (record.type === 'providerQuota') {
+            assertProviderQuotaScopeReferences(kv, record);
           }
 
           if (record.type === 'providerConnection') {
