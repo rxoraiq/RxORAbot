@@ -1164,9 +1164,25 @@ function validateProviderPrincipalFingerprintCandidates(record, candidates) {
 function registryInternalError(error) {
   const raw = String(error?.message || 'registry_operation_failed');
   const code = /^registry_[a-z0-9_]+$/.test(raw) ? raw : 'registry_operation_failed';
+  const conflictCodes = new Set([
+    'registry_index_corrupt',
+    'registry_record_key_mismatch',
+    'registry_connection_fingerprint_conflict',
+    'registry_connection_write_conflict',
+    'registry_principal_fingerprint_key_version_missing',
+    'provider_connection_write_conflict',
+    'registry_model_identity_conflict',
+    'registry_model_identity_immutable',
+    'registry_model_access_connection_not_found',
+    'registry_model_access_model_not_found',
+    'registry_model_access_provider_mismatch',
+    'registry_model_access_references_connection',
+    'registry_model_access_references_model',
+    'registry_model_access_provider_immutable'
+  ]);
   const status = code === 'registry_rebuild_limit_exceeded' ? 413
     : code === 'registry_storage_list_unavailable' ? 503
-      : ['registry_index_corrupt', 'registry_record_key_mismatch', 'registry_connection_fingerprint_conflict', 'registry_connection_write_conflict', 'registry_principal_fingerprint_key_version_missing', 'provider_connection_write_conflict'].includes(code) ? 409
+      : conflictCodes.has(code) ? 409
         : 400;
   return jsonResponse(status, { error: code });
 }
@@ -1185,6 +1201,100 @@ function validateStoredRegistryRecord(key, type, record) {
     throw new Error('registry_record_key_mismatch');
   }
   return record;
+}
+
+function listValidatedRegistryRecords(kv, type) {
+  const entries = listRegistryStorageEntries(kv, {
+    prefix: registryRecordStoragePrefix(type),
+    limit: MAX_REGISTRY_STORAGE_RECORDS + 1
+  });
+  if (entries.length > MAX_REGISTRY_STORAGE_RECORDS) {
+    throw new Error('registry_rebuild_limit_exceeded');
+  }
+  return entries.map(([key, record]) =>
+    validateStoredRegistryRecord(key, type, record)
+  );
+}
+
+function assertUniqueProviderModelIdentity(kv, record, recordKey) {
+  const entries = listRegistryStorageEntries(kv, {
+    prefix: registryRecordStoragePrefix('providerModelDefinition'),
+    limit: MAX_REGISTRY_STORAGE_RECORDS + 1
+  });
+
+  if (entries.length > MAX_REGISTRY_STORAGE_RECORDS) {
+    throw new Error('registry_rebuild_limit_exceeded');
+  }
+
+  for (const [existingKey, existingValue] of entries) {
+    const existing = validateStoredRegistryRecord(
+      existingKey, 'providerModelDefinition', existingValue
+    );
+
+    if (existingKey !== recordKey &&
+        existing.provider === record.provider &&
+        existing.providerModelId === record.providerModelId) {
+      throw new Error('registry_model_identity_conflict');
+    }
+  }
+}
+
+function assertConnectionModelAccessReferences(kv, access) {
+  const connectionKey = registryRecordStorageKey(
+    'providerConnection', { id: access.providerConnectionId }
+  );
+  const modelKey = registryRecordStorageKey(
+    'providerModelDefinition', { id: access.providerModelDefinitionId }
+  );
+
+  const connectionRaw = kv.get(connectionKey);
+  if (connectionRaw === undefined) {
+    throw new Error('registry_model_access_connection_not_found');
+  }
+
+  const modelRaw = kv.get(modelKey);
+  if (modelRaw === undefined) {
+    throw new Error('registry_model_access_model_not_found');
+  }
+
+  const connection = validateStoredRegistryRecord(
+    connectionKey, 'providerConnection', connectionRaw
+  );
+  const model = validateStoredRegistryRecord(
+    modelKey, 'providerModelDefinition', modelRaw
+  );
+
+  if (connection.provider !== model.provider) {
+    throw new Error('registry_model_access_provider_mismatch');
+  }
+}
+
+function assertNoConnectionModelAccessDependents(kv, record) {
+  if (record.type !== 'providerConnection' &&
+      record.type !== 'providerModelDefinition') return;
+
+  const accesses = listValidatedRegistryRecords(kv, 'connectionModelAccess');
+
+  for (const access of accesses) {
+    if (record.type === 'providerConnection' &&
+        access.providerConnectionId === record.id) {
+      throw new Error('registry_model_access_references_connection');
+    }
+
+    if (record.type === 'providerModelDefinition' &&
+        access.providerModelDefinitionId === record.id) {
+      throw new Error('registry_model_access_references_model');
+    }
+  }
+}
+
+function assertConnectionProviderUpdateCompatible(kv, previous, next) {
+  if (!previous || previous.provider === next.provider) return;
+
+  const accesses = listValidatedRegistryRecords(kv, 'connectionModelAccess');
+  if (accesses.some((access) => access.providerConnectionId === next.id)) {
+    throw new Error('registry_model_access_provider_immutable');
+  }
 }
 
 function updateRegistryRecordIndexes(kv, previousRecord, nextRecord) {
@@ -1279,6 +1389,9 @@ export class AIRegistry {
             ? previous === null
             : previous !== null && previous.updatedAt === body.expectedUpdatedAt;
           if (!expectedMatches) return { conflict: true };
+          if (previous && previous.provider !== record.provider) {
+            return { providerImmutable: true };
+          }
 
           const candidateVersions = new Set(candidates.map((candidate) => candidate.keyVersion));
           for (const [existingKey, existingValue] of entries) {
@@ -1301,6 +1414,7 @@ export class AIRegistry {
         if (outcome.keyVersionMissing) return jsonResponse(409, { error: 'registry_connection_fingerprint_key_version_missing' });
         if (outcome.duplicate) return jsonResponse(409, { error: 'registry_connection_fingerprint_conflict' });
         if (outcome.conflict) return jsonResponse(409, { error: 'registry_connection_write_conflict' });
+        if (outcome.providerImmutable) return jsonResponse(409, { error: 'provider_connection_provider_immutable' });
         return jsonResponse(200, { saved: true, disposition: outcome.disposition, key });
       } catch (error) {
         return registryInternalError(error);
@@ -1424,12 +1538,35 @@ export class AIRegistry {
         const record = validateVersionedRegistryRecord(body.record);
         const key = registryRecordStorageKey(record.type, record);
         const disposition = this.ctx.storage.transactionSync(() => {
-          const previous = this.ctx.storage.kv.get(key);
-          if (previous !== undefined) validateStoredRegistryRecord(key, record.type, previous);
-          updateRegistryRecordIndexes(this.ctx.storage.kv, previous, record);
-          this.ctx.storage.kv.put(key, record);
+          const kv = this.ctx.storage.kv;
+          const previous = kv.get(key);
+
+          if (previous !== undefined) {
+            validateStoredRegistryRecord(key, record.type, previous);
+          }
+
+          if (record.type === 'providerModelDefinition') {
+            if (previous &&
+                (previous.provider !== record.provider ||
+                 previous.providerModelId !== record.providerModelId)) {
+              throw new Error('registry_model_identity_immutable');
+            }
+            assertUniqueProviderModelIdentity(kv, record, key);
+          }
+
+          if (record.type === 'connectionModelAccess') {
+            assertConnectionModelAccessReferences(kv, record);
+          }
+
+          if (record.type === 'providerConnection') {
+            assertConnectionProviderUpdateCompatible(kv, previous, record);
+          }
+
+          updateRegistryRecordIndexes(kv, previous, record);
+          kv.put(key, record);
           return previous === undefined ? 'created' : 'updated';
         });
+
         return jsonResponse(200, { saved: true, disposition, key });
       } catch (error) {
         return registryInternalError(error);
@@ -1442,11 +1579,15 @@ export class AIRegistry {
       try {
         const key = registryRecordStorageKey(body.type, body.identity);
         const deleted = this.ctx.storage.transactionSync(() => {
-          const previous = this.ctx.storage.kv.get(key);
+          const kv = this.ctx.storage.kv;
+          const previous = kv.get(key);
           if (previous === undefined) return false;
           validateStoredRegistryRecord(key, body.type, previous);
-          updateRegistryRecordIndexes(this.ctx.storage.kv, previous, null);
-          this.ctx.storage.kv.delete(key);
+
+          assertNoConnectionModelAccessDependents(kv, previous);
+
+          updateRegistryRecordIndexes(kv, previous, null);
+          kv.delete(key);
           return true;
         });
         return jsonResponse(200, { deleted, key });
