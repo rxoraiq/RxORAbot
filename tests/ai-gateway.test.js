@@ -1759,3 +1759,188 @@ test('ProviderConnection list pagination is bounded and keyring configuration fa
   assert.equal(blocked.status, 503);
   assert.equal((await blocked.json()).error, 'provider_fingerprint_keyring_not_configured');
 });
+
+test('owner ProviderPrincipal registration stores only HMAC fingerprints and deduplicates retained versions', async () => {
+  const env = makeEnv();
+  const rawScope = 'private-openrouter-organization-id-012345';
+  const requestBody = {
+    provider: 'openrouter', scopeType: 'organization', scopeIdentifier: rawScope, acknowledgeVerified: true
+  };
+  const created = await aiGatewayWorker.fetch(ownerRequest('/owner/provider-principals/save', requestBody), env);
+  assert.equal(created.status, 200, await created.clone().text());
+  const createdPayload = await created.json();
+  const principalId = createdPayload.principal.id;
+  assert.equal(createdPayload.disposition, 'created');
+  assert.equal(createdPayload.principal.identitySource, 'owner_verified');
+  assert.equal(createdPayload.principal.confidence, 'high');
+  assert.equal(JSON.stringify(createdPayload).includes(rawScope), false);
+  assert.equal(JSON.stringify(createdPayload).includes('scopeFingerprint'), false);
+
+  const stored = env.AI_REGISTRY.storage.kv.get('providerPrincipal:v1:' + principalId);
+  assert.ok(stored.scopeFingerprint.value);
+  assert.equal(JSON.stringify(stored).includes(rawScope), false);
+  assert.equal(stored.identitySource, 'owner_verified');
+  const rebuilt = await registryInternalRequest(env.AI_REGISTRY, '/registry/v1/indexes/rebuild', {});
+  assert.equal(rebuilt.status, 200, await rebuilt.clone().text());
+  const principalIndex = env.AI_REGISTRY.storage.kv.get(`providerPrincipalIndex:v1:openrouter:${stored.scopeFingerprint.value}`);
+  assert.ok(principalIndex.recordKeys.includes('providerPrincipal:v1:' + principalId));
+
+  const duplicate = await aiGatewayWorker.fetch(ownerRequest('/owner/provider-principals/save', requestBody), env);
+  assert.equal(duplicate.status, 200, await duplicate.clone().text());
+  const duplicatePayload = await duplicate.json();
+  assert.equal(duplicatePayload.disposition, 'unchanged');
+  assert.equal(duplicatePayload.principal.id, principalId);
+
+  const noAttestation = await aiGatewayWorker.fetch(ownerRequest('/owner/provider-principals/save', {
+    ...requestBody, acknowledgeVerified: false
+  }), env);
+  assert.equal(noAttestation.status, 400);
+  assert.equal((await noAttestation.json()).error, 'provider_principal_verification_ack_required');
+
+  const denied = await aiGatewayWorker.fetch(ownerRequest(
+    '/owner/provider-principals/save', requestBody, createInitData({ userId: 222222222 })
+  ), env);
+  assert.equal(denied.status, 403);
+});
+
+test('ProviderPrincipal deduplication fails closed when a retained HMAC version is missing', async () => {
+  const oldHmac = randomBytes(32).toString('base64');
+  const newHmac = randomBytes(32).toString('base64');
+  const env = makeEnv({
+    PROVIDER_FINGERPRINT_KEYRING: JSON.stringify({ activeKeyVersion: 'v1', keys: { v1: oldHmac } })
+  });
+  const original = {
+    provider: 'groq', scopeType: 'organization', scopeIdentifier: 'groq-organization-a-001', acknowledgeVerified: true
+  };
+  const first = await aiGatewayWorker.fetch(ownerRequest('/owner/provider-principals/save', original), env);
+  assert.equal(first.status, 200, await first.clone().text());
+  const firstId = (await first.json()).principal.id;
+
+  env.PROVIDER_FINGERPRINT_KEYRING = JSON.stringify({ activeKeyVersion: 'v2', keys: { v2: newHmac } });
+  const differentScope = await aiGatewayWorker.fetch(ownerRequest('/owner/provider-principals/save', {
+    ...original, scopeIdentifier: 'groq-organization-b-002'
+  }), env);
+  assert.equal(differentScope.status, 409);
+  assert.equal((await differentScope.json()).error, 'registry_principal_fingerprint_key_version_missing');
+  assert.equal([...env.AI_REGISTRY.storage.kv.list({ prefix: 'providerPrincipal:v1:', limit: 10 })].length, 1);
+
+  env.PROVIDER_FINGERPRINT_KEYRING = JSON.stringify({
+    activeKeyVersion: 'v2', keys: { v1: oldHmac, v2: newHmac }
+  });
+  const duplicate = await aiGatewayWorker.fetch(ownerRequest('/owner/provider-principals/save', original), env);
+  assert.equal(duplicate.status, 200);
+  const duplicatePayload = await duplicate.json();
+  assert.equal(duplicatePayload.principal.id, firstId);
+  assert.equal(duplicatePayload.disposition, 'unchanged');
+});
+
+test('multiple ProviderConnections can link to one same-provider principal and unlink atomically', async () => {
+  const env = makeEnv();
+  const connectionA = await aiGatewayWorker.fetch(ownerRequest('/owner/provider-connections/save', {
+    provider: 'openrouter', apiKey: 'openrouter-connection-a-secret-123'
+  }), env);
+  const connectionB = await aiGatewayWorker.fetch(ownerRequest('/owner/provider-connections/save', {
+    provider: 'openrouter', apiKey: 'openrouter-connection-b-secret-456'
+  }), env);
+  assert.equal(connectionA.status, 200);
+  assert.equal(connectionB.status, 200);
+  const connectionAId = (await connectionA.json()).connection.id;
+  const connectionBId = (await connectionB.json()).connection.id;
+  const principalResponse = await aiGatewayWorker.fetch(ownerRequest('/owner/provider-principals/save', {
+    provider: 'openrouter', scopeType: 'project', scopeIdentifier: 'private-openrouter-project-789', acknowledgeVerified: true
+  }), env);
+  assert.equal(principalResponse.status, 200, await principalResponse.clone().text());
+  const principalId = (await principalResponse.json()).principal.id;
+
+  const linkedA = await aiGatewayWorker.fetch(ownerRequest('/owner/provider-connections/link-principal', {
+    connectionId: connectionAId, principalId
+  }), env);
+  assert.equal(linkedA.status, 200, await linkedA.clone().text());
+  assert.deepEqual((await linkedA.json()).connection.providerPrincipalRefs, [principalId]);
+  const linkedB = await aiGatewayWorker.fetch(ownerRequest('/owner/provider-connections/link-principal', {
+    connectionId: connectionBId, principalId
+  }), env);
+  assert.equal(linkedB.status, 200, await linkedB.clone().text());
+  assert.deepEqual((await linkedB.json()).connection.providerPrincipalRefs, [principalId]);
+
+  const linkAgain = await aiGatewayWorker.fetch(ownerRequest('/owner/provider-connections/link-principal', {
+    connectionId: connectionAId, principalId
+  }), env);
+  assert.equal(linkAgain.status, 200);
+  assert.equal((await linkAgain.json()).disposition, 'unchanged');
+
+  const unlinked = await aiGatewayWorker.fetch(ownerRequest('/owner/provider-connections/unlink-principal', {
+    connectionId: connectionAId, principalId
+  }), env);
+  assert.equal(unlinked.status, 200, await unlinked.clone().text());
+  assert.deepEqual((await unlinked.json()).connection.providerPrincipalRefs, []);
+  assert.deepEqual(env.AI_REGISTRY.storage.kv.get('providerConnection:v1:' + connectionBId).providerPrincipalRefs, [principalId]);
+  assert.ok(env.AI_REGISTRY.storage.kv.get('providerPrincipal:v1:' + principalId), 'unlinking must not delete the shared principal');
+});
+
+test('ProviderPrincipal links reject cross-provider, unverified, and stale writes', async () => {
+  const env = makeEnv();
+  const connection = await aiGatewayWorker.fetch(ownerRequest('/owner/provider-connections/save', {
+    provider: 'openrouter', apiKey: 'openrouter-connection-for-mismatch-123'
+  }), env);
+  const connectionId = (await connection.json()).connection.id;
+  const wrongProvider = await aiGatewayWorker.fetch(ownerRequest('/owner/provider-principals/save', {
+    provider: 'groq', scopeType: 'organization', scopeIdentifier: 'groq-org-not-openrouter-123', acknowledgeVerified: true
+  }), env);
+  const wrongPrincipalId = (await wrongProvider.json()).principal.id;
+  const mismatch = await aiGatewayWorker.fetch(ownerRequest('/owner/provider-connections/link-principal', {
+    connectionId, principalId: wrongPrincipalId
+  }), env);
+  assert.equal(mismatch.status, 409);
+  assert.equal((await mismatch.json()).error, 'provider_principal_provider_mismatch');
+
+  const principal = await aiGatewayWorker.fetch(ownerRequest('/owner/provider-principals/save', {
+    provider: 'openrouter', scopeType: 'organization', scopeIdentifier: 'openrouter-unverified-org-456', acknowledgeVerified: true
+  }), env);
+  const principalId = (await principal.json()).principal.id;
+  const current = env.AI_REGISTRY.storage.kv.get('providerConnection:v1:' + connectionId);
+  const stale = await registryInternalRequest(env.AI_REGISTRY, '/registry/v1/provider-connection/principal-link', {
+    connectionId, principalId, operation: 'link',
+    expectedUpdatedAt: '2026-12-01T00:00:00.000Z', proposedUpdatedAt: new Date(Date.now() + 5000).toISOString()
+  });
+  assert.equal(stale.status, 409);
+  assert.equal((await stale.json()).error, 'provider_connection_write_conflict');
+  assert.equal(env.AI_REGISTRY.storage.kv.get('providerConnection:v1:' + connectionId).updatedAt, current.updatedAt);
+
+  const lowConfidence = createProviderPrincipalRecord({
+    id: 'principal-low-confidence', provider: 'openrouter', scopeType: 'organization',
+    scopeFingerprint: await fingerprintPrincipalScope('low-confidence-scope-123', 'openrouter', 'organization',
+      parseProviderFingerprintKeyring(env.PROVIDER_FINGERPRINT_KEYRING, vaultKey), webcrypto),
+    identitySource: 'owner_verified', confidence: 'low', verifiedAt: stamp, createdAt: stamp, updatedAt: stamp
+  });
+  const seeded = await registryInternalRequest(env.AI_REGISTRY, '/registry/v1/record/put', { record: lowConfidence });
+  assert.equal(seeded.status, 200);
+  const notVerified = await aiGatewayWorker.fetch(ownerRequest('/owner/provider-connections/link-principal', {
+    connectionId, principalId: lowConfidence.id
+  }), env);
+  assert.equal(notVerified.status, 409);
+  assert.equal((await notVerified.json()).error, 'provider_principal_not_verified');
+});
+
+test('ProviderPrincipal listing is cursor-paginated and never returns fingerprint values', async () => {
+  const env = makeEnv();
+  for (const scopeIdentifier of ['principal-list-a-123', 'principal-list-b-456', 'principal-list-c-789']) {
+    const saved = await aiGatewayWorker.fetch(ownerRequest('/owner/provider-principals/save', {
+      provider: 'openrouter', scopeType: 'organization', scopeIdentifier, acknowledgeVerified: true
+    }), env);
+    assert.equal(saved.status, 200, await saved.clone().text());
+  }
+  const first = await aiGatewayWorker.fetch(ownerRequest('/owner/provider-principals/list', { limit: 2 }), env);
+  const firstPayload = await first.json();
+  assert.equal(first.status, 200);
+  assert.equal(firstPayload.principals.length, 2);
+  assert.equal(typeof firstPayload.nextCursor, 'string');
+  assert.equal(JSON.stringify(firstPayload).includes('scopeFingerprint'), false);
+  const second = await aiGatewayWorker.fetch(ownerRequest('/owner/provider-principals/list', {
+    limit: 2, cursor: firstPayload.nextCursor
+  }), env);
+  const secondPayload = await second.json();
+  assert.equal(second.status, 200);
+  assert.equal(secondPayload.principals.length, 1);
+  assert.equal(secondPayload.nextCursor, null);
+});

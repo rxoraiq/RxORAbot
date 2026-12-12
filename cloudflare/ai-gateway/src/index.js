@@ -24,7 +24,10 @@ import {
 import {
   parseProviderFingerprintKeyring,
   fingerprintCredentialCandidates,
-  createProviderConnectionRecord
+  fingerprintPrincipalScopeCandidates,
+  createProviderConnectionRecord,
+  createProviderPrincipalRecord,
+  linkProviderPrincipal
 } from './provider-identity.js';
 
 const MAX_BODY_BYTES = 24 * 1024;
@@ -689,11 +692,19 @@ async function handleChatConsentRevoke(request, env, cors) {
 
 
 const PROVIDER_CONNECTION_ID = /^[A-Za-z0-9][A-Za-z0-9._-]{0,99}$/;
+const PROVIDER_PRINCIPAL_SCOPES = new Set(['account', 'organization', 'project', 'workspace', 'provider_specific']);
 
 function assertProviderConnectionBody(body, allowedKeys) {
   if (!body || typeof body !== 'object' || Array.isArray(body) ||
       Object.keys(body).some((key) => !allowedKeys.includes(key))) {
     throw new Error('provider_connection_input_invalid');
+  }
+}
+
+function assertProviderPrincipalBody(body, allowedKeys) {
+  if (!body || typeof body !== 'object' || Array.isArray(body) ||
+      Object.keys(body).some((key) => !allowedKeys.includes(key))) {
+    throw new Error('provider_principal_input_invalid');
   }
 }
 
@@ -732,6 +743,26 @@ async function providerConnectionRegistryRequest(env, path, body) {
 async function readProviderConnection(env, id) {
   const payload = await providerConnectionRegistryRequest(env, '/registry/v1/record/get', {
     type: 'providerConnection', identity: { id }
+  });
+  return payload.found ? payload.record : null;
+}
+
+function publicProviderPrincipal(record) {
+  return {
+    id: record.id,
+    provider: record.provider,
+    scopeType: record.scopeType,
+    identitySource: record.identitySource,
+    confidence: record.confidence,
+    verifiedAt: record.verifiedAt,
+    createdAt: record.createdAt,
+    updatedAt: record.updatedAt
+  };
+}
+
+async function readProviderPrincipal(env, id) {
+  const payload = await providerConnectionRegistryRequest(env, '/registry/v1/record/get', {
+    type: 'providerPrincipal', identity: { id }
   });
   return payload.found ? payload.record : null;
 }
@@ -820,12 +851,88 @@ async function handleOwnerProviderConnectionRoute(path, body, env) {
     return jsonResponse(200, { deleted: true, id: body.id });
   }
 
+  if (path === '/owner/provider-connections/link-principal' || path === '/owner/provider-connections/unlink-principal') {
+    assertProviderConnectionBody(body, ['connectionId', 'principalId']);
+    if (typeof body.connectionId !== 'string' || !PROVIDER_CONNECTION_ID.test(body.connectionId)) throw new Error('provider_connection_id_invalid');
+    if (typeof body.principalId !== 'string' || !PROVIDER_CONNECTION_ID.test(body.principalId)) throw new Error('provider_principal_id_invalid');
+    const connection = await readProviderConnection(env, body.connectionId);
+    if (!connection) throw new Error('provider_connection_not_found');
+    const principal = await readProviderPrincipal(env, body.principalId);
+    if (!principal) throw new Error('provider_principal_not_found');
+    const operation = path.endsWith('/link-principal') ? 'link' : 'unlink';
+    if (operation === 'link') {
+      const checkedAt = new Date(Math.max(Date.now(), Date.parse(connection.updatedAt) + 1, Date.parse(principal.verifiedAt))).toISOString();
+      linkProviderPrincipal(connection, principal, checkedAt);
+    }
+    const expectedUpdatedAt = connection.updatedAt;
+    const proposedUpdatedAt = new Date(Math.max(Date.now(), Date.parse(connection.updatedAt) + 1, Date.parse(principal.verifiedAt))).toISOString();
+    const saved = await providerConnectionRegistryRequest(env, '/registry/v1/provider-connection/principal-link', {
+      connectionId: connection.id, principalId: principal.id, operation, expectedUpdatedAt, proposedUpdatedAt
+    });
+    return jsonResponse(200, { saved: saved.disposition !== 'unchanged', disposition: saved.disposition, connection: publicProviderConnection(saved.record) });
+  }
+
+  return jsonResponse(404, { error: 'route_not_found' });
+}
+
+async function handleOwnerProviderPrincipalRoute(path, body, env) {
+  if (path === '/owner/provider-principals/list') {
+    assertProviderPrincipalBody(body, ['limit', 'cursor']);
+    const limit = body.limit === undefined ? 50 : body.limit;
+    if (!Number.isSafeInteger(limit) || limit < 1 || limit > 100) throw new Error('provider_principal_page_limit_invalid');
+    if (body.cursor !== undefined && body.cursor !== null &&
+        (typeof body.cursor !== 'string' || !body.cursor.startsWith('providerPrincipal:v1:') || body.cursor.length > 400)) {
+      throw new Error('provider_principal_cursor_invalid');
+    }
+    const page = await providerConnectionRegistryRequest(env, '/registry/v1/records/list', {
+      type: 'providerPrincipal', limit, cursor: body.cursor ?? null
+    });
+    return jsonResponse(200, {
+      principals: page.records.map(publicProviderPrincipal),
+      nextCursor: page.nextCursor
+    });
+  }
+
+  if (path === '/owner/provider-principals/save') {
+    assertProviderPrincipalBody(body, ['provider', 'scopeType', 'scopeIdentifier', 'acknowledgeVerified']);
+    const provider = typeof body.provider === 'string' ? body.provider.trim() : '';
+    if (!Object.hasOwn(PROVIDERS, provider)) throw new Error('provider_not_supported');
+    const scopeType = typeof body.scopeType === 'string' ? body.scopeType.trim() : '';
+    if (!PROVIDER_PRINCIPAL_SCOPES.has(scopeType)) throw new Error('provider_principal_scope_invalid');
+    if (body.acknowledgeVerified !== true) throw new Error('provider_principal_verification_ack_required');
+    const scopeIdentifier = typeof body.scopeIdentifier === 'string' ? body.scopeIdentifier.trim() : '';
+    if (!scopeIdentifier || scopeIdentifier.length > 1024 || /[\u0000-\u001f\u007f]/.test(scopeIdentifier)) {
+      throw new Error('provider_principal_identifier_invalid');
+    }
+    if (!env.VAULT_ENCRYPTION_KEY) throw new Error('vault_encryption_key_not_configured');
+    if (!env.PROVIDER_FINGERPRINT_KEYRING) throw new Error('provider_fingerprint_keyring_not_configured');
+
+    const keyring = parseProviderFingerprintKeyring(String(env.PROVIDER_FINGERPRINT_KEYRING), env.VAULT_ENCRYPTION_KEY);
+    const fingerprintCandidates = await fingerprintPrincipalScopeCandidates(scopeIdentifier, provider, scopeType, keyring);
+    const activeFingerprint = fingerprintCandidates.find((item) => item.keyVersion === keyring.activeKeyVersion);
+    if (!activeFingerprint) throw new Error('provider_fingerprint_keyring_invalid');
+    const now = new Date().toISOString();
+    const record = createProviderPrincipalRecord({
+      id: crypto.randomUUID(), provider, scopeType, scopeFingerprint: activeFingerprint,
+      identitySource: 'owner_verified', confidence: 'high', verifiedAt: now, createdAt: now, updatedAt: now
+    });
+    const saved = await providerConnectionRegistryRequest(env, '/registry/v1/provider-principal/upsert', {
+      record, fingerprintCandidates
+    });
+    return jsonResponse(200, {
+      saved: saved.disposition === 'created',
+      disposition: saved.disposition,
+      principal: publicProviderPrincipal(saved.record)
+    });
+  }
+
   return jsonResponse(404, { error: 'route_not_found' });
 }
 
 async function handleOwnerRoute(path, request, env) {
   await authorizeOwner(request, env);
   const body = await readJsonBody(request);
+  if (path.startsWith('/owner/provider-principals/')) return handleOwnerProviderPrincipalRoute(path, body, env);
   if (path.startsWith('/owner/provider-connections/')) return handleOwnerProviderConnectionRoute(path, body, env);
   const registry = await loadRegistry(env);
 
@@ -1031,12 +1138,35 @@ function validateProviderConnectionFingerprintCandidates(record, candidates) {
   return candidates;
 }
 
+function validateProviderPrincipalFingerprintCandidates(record, candidates) {
+  if (!Array.isArray(candidates) || candidates.length < 1 || candidates.length > 8) {
+    throw new Error('registry_principal_fingerprint_candidates_invalid');
+  }
+  const versions = new Set();
+  for (const candidate of candidates) {
+    if (!candidate || typeof candidate !== 'object' || Array.isArray(candidate) ||
+        Object.keys(candidate).some((key) => !['algorithm', 'keyVersion', 'value'].includes(key)) ||
+        candidate.algorithm !== 'HMAC-SHA-256' || typeof candidate.keyVersion !== 'string' ||
+        !/^[A-Za-z0-9._-]{1,40}$/.test(candidate.keyVersion) ||
+        typeof candidate.value !== 'string' || !/^[a-f0-9]{64}$/.test(candidate.value) ||
+        versions.has(candidate.keyVersion)) {
+      throw new Error('registry_principal_fingerprint_candidates_invalid');
+    }
+    versions.add(candidate.keyVersion);
+  }
+  const current = record.scopeFingerprint;
+  if (!candidates.some((candidate) =>
+    candidate.keyVersion === current.keyVersion && candidate.value === current.value
+  )) throw new Error('registry_principal_fingerprint_candidates_invalid');
+  return candidates;
+}
+
 function registryInternalError(error) {
   const raw = String(error?.message || 'registry_operation_failed');
   const code = /^registry_[a-z0-9_]+$/.test(raw) ? raw : 'registry_operation_failed';
   const status = code === 'registry_rebuild_limit_exceeded' ? 413
     : code === 'registry_storage_list_unavailable' ? 503
-      : ['registry_index_corrupt', 'registry_record_key_mismatch', 'registry_connection_fingerprint_conflict', 'registry_connection_write_conflict'].includes(code) ? 409
+      : ['registry_index_corrupt', 'registry_record_key_mismatch', 'registry_connection_fingerprint_conflict', 'registry_connection_write_conflict', 'registry_principal_fingerprint_key_version_missing', 'provider_connection_write_conflict'].includes(code) ? 409
         : 400;
   return jsonResponse(status, { error: code });
 }
@@ -1172,6 +1302,102 @@ export class AIRegistry {
         if (outcome.duplicate) return jsonResponse(409, { error: 'registry_connection_fingerprint_conflict' });
         if (outcome.conflict) return jsonResponse(409, { error: 'registry_connection_write_conflict' });
         return jsonResponse(200, { saved: true, disposition: outcome.disposition, key });
+      } catch (error) {
+        return registryInternalError(error);
+      }
+    }
+
+    if (url.pathname === '/registry/v1/provider-principal/upsert' && request.method === 'POST') {
+      const body = await readRegistryInternalBody(request);
+      if (!body || Object.keys(body).some((key) => !['record', 'fingerprintCandidates'].includes(key)) ||
+          !Object.hasOwn(body, 'record') || !Object.hasOwn(body, 'fingerprintCandidates')) {
+        return jsonResponse(400, { error: 'invalid_json' });
+      }
+      try {
+        const record = validateVersionedRegistryRecord(body.record);
+        if (record.type !== 'providerPrincipal') throw new Error('registry_record_type_invalid');
+        const candidates = validateProviderPrincipalFingerprintCandidates(record, body.fingerprintCandidates);
+        const key = registryRecordStorageKey('providerPrincipal', record);
+        const kv = this.ctx.storage.kv;
+        const outcome = this.ctx.storage.transactionSync(() => {
+          const entries = listRegistryStorageEntries(kv, {
+            prefix: registryRecordStoragePrefix('providerPrincipal'),
+            limit: MAX_REGISTRY_STORAGE_RECORDS + 1
+          });
+          if (entries.length > MAX_REGISTRY_STORAGE_RECORDS) throw new Error('registry_rebuild_limit_exceeded');
+          const previousAtKey = kv.get(key);
+          if (previousAtKey !== undefined) validateStoredRegistryRecord(key, 'providerPrincipal', previousAtKey);
+          const candidateVersions = new Set(candidates.map((candidate) => candidate.keyVersion));
+          for (const [existingKey, existingValue] of entries) {
+            const existing = validateStoredRegistryRecord(existingKey, 'providerPrincipal', existingValue);
+            if (existing.provider !== record.provider || existing.scopeType !== record.scopeType) continue;
+            if (!candidateVersions.has(existing.scopeFingerprint.keyVersion)) return { keyVersionMissing: true };
+            const duplicate = candidates.some((candidate) =>
+              candidate.keyVersion === existing.scopeFingerprint.keyVersion && candidate.value === existing.scopeFingerprint.value
+            );
+            if (duplicate) return { duplicate: existing };
+          }
+          if (previousAtKey !== undefined) return { conflict: true };
+          updateRegistryRecordIndexes(kv, null, record);
+          kv.put(key, record);
+          return { created: record };
+        });
+        if (outcome.keyVersionMissing) return jsonResponse(409, { error: 'registry_principal_fingerprint_key_version_missing' });
+        if (outcome.conflict) return jsonResponse(409, { error: 'registry_principal_write_conflict' });
+        if (outcome.duplicate) return jsonResponse(200, { saved: true, disposition: 'unchanged', record: outcome.duplicate });
+        return jsonResponse(200, { saved: true, disposition: 'created', record: outcome.created });
+      } catch (error) {
+        return registryInternalError(error);
+      }
+    }
+
+    if (url.pathname === '/registry/v1/provider-connection/principal-link' && request.method === 'POST') {
+      const body = await readRegistryInternalBody(request);
+      if (!body || Object.keys(body).some((key) => !['connectionId', 'principalId', 'operation', 'expectedUpdatedAt', 'proposedUpdatedAt'].includes(key)) ||
+          typeof body.connectionId !== 'string' || typeof body.principalId !== 'string' ||
+          !['link', 'unlink'].includes(body.operation) ||
+          typeof body.expectedUpdatedAt !== 'string' || !Number.isFinite(Date.parse(body.expectedUpdatedAt)) ||
+          typeof body.proposedUpdatedAt !== 'string' || !Number.isFinite(Date.parse(body.proposedUpdatedAt))) {
+        return jsonResponse(400, { error: 'invalid_json' });
+      }
+      try {
+        const connectionKey = registryRecordStorageKey('providerConnection', { id: body.connectionId });
+        const principalKey = registryRecordStorageKey('providerPrincipal', { id: body.principalId });
+        const kv = this.ctx.storage.kv;
+        const outcome = this.ctx.storage.transactionSync(() => {
+          const current = kv.get(connectionKey);
+          const principal = kv.get(principalKey);
+          if (current === undefined) return { missingConnection: true };
+          if (principal === undefined) return { missingPrincipal: true };
+          validateStoredRegistryRecord(connectionKey, 'providerConnection', current);
+          validateStoredRegistryRecord(principalKey, 'providerPrincipal', principal);
+          if (current.updatedAt !== body.expectedUpdatedAt) return { conflict: true };
+          if (current.provider !== principal.provider) return { providerMismatch: true };
+          if (body.operation === 'link' && (principal.confidence !== 'high' || !principal.verifiedAt)) return { notVerified: true };
+          const refs = new Set(current.providerPrincipalRefs);
+          const hadRef = refs.has(principal.id);
+          if (body.operation === 'link') refs.add(principal.id);
+          else refs.delete(principal.id);
+          const changed = hadRef !== refs.has(principal.id);
+          if (!changed) return { unchanged: true, record: current };
+          const proposedMs = Date.parse(body.proposedUpdatedAt);
+          if (proposedMs <= Date.parse(current.updatedAt) || proposedMs < Date.parse(principal.verifiedAt)) return { timestampInvalid: true };
+          const next = validateVersionedRegistryRecord({
+            ...current,
+            providerPrincipalRefs: [...refs].sort((a, b) => a.localeCompare(b)),
+            updatedAt: body.proposedUpdatedAt
+          });
+          updateRegistryRecordIndexes(kv, current, next);
+          kv.put(connectionKey, next);
+          return { changed: true, record: next };
+        });
+        if (outcome.missingConnection) return jsonResponse(404, { error: 'provider_connection_not_found' });
+        if (outcome.missingPrincipal) return jsonResponse(404, { error: 'provider_principal_not_found' });
+        if (outcome.conflict) return jsonResponse(409, { error: 'provider_connection_write_conflict' });
+        if (outcome.providerMismatch) return jsonResponse(409, { error: 'provider_principal_provider_mismatch' });
+        if (outcome.notVerified) return jsonResponse(409, { error: 'provider_principal_not_verified' });
+        if (outcome.timestampInvalid) return jsonResponse(409, { error: 'provider_principal_link_timestamp_invalid' });
+        return jsonResponse(200, { saved: true, disposition: outcome.unchanged ? 'unchanged' : body.operation === 'link' ? 'linked' : 'unlinked', record: outcome.record });
       } catch (error) {
         return registryInternalError(error);
       }
@@ -1418,8 +1644,8 @@ export default {
       const status = message === 'owner_access_denied' || message === 'origin_not_allowed' ? 403
         : authErrors.has(message) ? 401
           : message === 'all_providers_rate_limited' ? 429
-          : message === 'model_not_found' || message === 'provider_connection_not_found' ? 404
-          : ['provider_connection_provider_immutable', 'registry_connection_fingerprint_conflict', 'registry_connection_fingerprint_key_version_missing', 'registry_connection_write_conflict', 'registry_index_corrupt', 'registry_record_key_mismatch', 'registry_write_conflict'].includes(message) ? 409
+          : message === 'model_not_found' || message === 'provider_connection_not_found' || message === 'provider_principal_not_found' ? 404
+          : ['provider_connection_provider_immutable', 'provider_principal_provider_mismatch', 'provider_principal_not_verified', 'provider_principal_link_timestamp_invalid', 'provider_connection_write_conflict', 'registry_connection_fingerprint_conflict', 'registry_connection_fingerprint_key_version_missing', 'registry_connection_write_conflict', 'registry_principal_fingerprint_key_version_missing', 'registry_principal_write_conflict', 'registry_index_corrupt', 'registry_record_key_mismatch', 'registry_write_conflict'].includes(message) ? 409
           : ['provider_fingerprint_keyring_not_configured', 'provider_fingerprint_keyring_invalid', 'provider_fingerprint_crypto_unavailable', 'provider_connection_storage_unavailable', 'vault_encryption_key_not_configured', 'registry_storage_list_unavailable'].includes(message) ? 503
           : message === 'registry_rebuild_limit_exceeded' ? 413
           : message === 'provider_not_supported' ? 400
@@ -1435,7 +1661,12 @@ export default {
         'gateway_auth_not_configured', 'owner_access_denied', 'telegram_init_data_missing_or_invalid',
         'provider_connection_input_invalid', 'provider_connection_id_invalid', 'provider_connection_page_limit_invalid',
         'provider_connection_cursor_invalid', 'provider_connection_not_found', 'provider_connection_provider_immutable',
-        'provider_connection_storage_unavailable', 'provider_fingerprint_keyring_not_configured',
+        'provider_connection_storage_unavailable', 'provider_principal_page_limit_invalid', 'provider_principal_cursor_invalid',
+        'provider_principal_input_invalid', 'provider_principal_id_invalid', 'provider_principal_scope_invalid', 'provider_principal_identifier_invalid',
+        'provider_principal_verification_ack_required', 'provider_principal_not_found', 'provider_principal_provider_mismatch',
+        'provider_principal_not_verified', 'provider_principal_link_timestamp_invalid', 'provider_connection_write_conflict',
+        'registry_principal_fingerprint_candidates_invalid', 'registry_principal_fingerprint_key_version_missing',
+        'registry_principal_write_conflict', 'provider_fingerprint_keyring_not_configured',
         'provider_fingerprint_keyring_invalid', 'provider_fingerprint_vault_key_invalid', 'provider_fingerprint_key_invalid',
         'provider_fingerprint_key_separation_invalid', 'provider_fingerprint_key_versions_not_unique',
         'provider_fingerprint_crypto_unavailable', 'provider_fingerprint_input_invalid',

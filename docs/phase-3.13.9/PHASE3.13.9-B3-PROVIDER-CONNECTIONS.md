@@ -1,6 +1,6 @@
 # Phase 3.13.9-B3 — Owner-only ProviderConnection management
 
-Status: Code implementation candidate; review through PR required. No Worker deployment, secret change, Registry v2 migration, Durable Object migration, or production storage write is included.
+Status: Merged into main through PR #20 on 2026-12-12 (merge commit 8203db651b0b1c029e17472d404366707d2e0092). No Worker deployment, secret change, Registry v2 migration, Durable Object migration, or production storage write was included.
 Base: 6d12b919026a6668f57d5fab50cdb02e35be016f
 
 ## Scope
