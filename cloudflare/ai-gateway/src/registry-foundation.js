@@ -19,6 +19,36 @@ const SUBJECT_TYPES = new Set(['providerConnection', 'providerPrincipal', 'provi
 const RESERVATION_STATES = new Set(['pending', 'dispatching', 'committed', 'released', 'expired', 'uncertain']);
 const AVAILABILITY = new Set(['available', 'unavailable', 'unknown']);
 const CONFIDENCE = new Set(['high', 'medium', 'low']);
+const MODEL_MODALITIES = new Set(['text', 'image', 'audio', 'video', 'document', 'pdf', 'embedding']);
+const MODEL_DECLARED_CAPABILITIES = new Set([
+  'textChat', 'multilingual', 'reasoning', 'vision', 'documentUnderstanding', 'pdf', 'ocr',
+  'audioInput', 'audioOutput', 'embeddings', 'reranking', 'functionCalling', 'structuredOutput',
+  'longContext', 'coding', 'translation', 'summarization'
+]);
+const MODEL_DISCOVERY_SOURCES = new Set(['provider_api', 'public_catalog', 'validated_metadata']);
+const MODEL_LIFECYCLE_STATES = new Set(['active', 'deprecated', 'disabled']);
+const ACCESS_SOURCES = new Set(['provider_api', 'validated_metadata', 'unknown']);
+const ENTITLEMENT_STATES = new Set(['free_verified', 'free_quota_limited', 'trial_limited', 'paid', 'unknown', 'deprecated', 'disabled']);
+const BILLING_EVIDENCE_SOURCES = new Set(['provider_api', 'official_provider_pricing', 'verified_owner_supplied']);
+const OVERAGE_BEHAVIORS = new Set(['hard_block', 'paid_overage', 'unknown']);
+const MODEL_TEST_OPERATIONS = new Set(['text_chat', 'vision', 'document', 'pdf', 'audio_input', 'audio_output', 'function_calling', 'structured_output', 'embedding', 'reranking']);
+
+function assertStringList(value, allowed, maxItems, code) {
+  if (!Array.isArray(value) || value.length > maxItems ||
+      value.some((item) => typeof item !== 'string' || !allowed.has(item)) ||
+      new Set(value).size !== value.length) throw new Error(code);
+}
+function assertSafeIdList(value, maxItems, code) {
+  if (!Array.isArray(value) || value.length > maxItems ||
+      value.some((item) => typeof item !== 'string' || !SAFE_ID.test(item)) ||
+      new Set(value).size !== value.length) throw new Error(code);
+}
+function assertNullableDate(value, code) {
+  return value === null ? null : assertDate(value, code);
+}
+function assertEvidenceFreshness(checkedAt, expiresAt, code) {
+  if (assertDate(expiresAt, code) <= assertDate(checkedAt, code)) throw new Error(code);
+}
 
 function assertObject(value, code = 'registry_record_invalid') {
   if (!value || typeof value !== 'object' || Array.isArray(value)) throw new Error(code);
@@ -115,16 +145,103 @@ export function validateVersionedRegistryRecord(record) {
       const principalUpdatedAt = assertDate(record.updatedAt);
       if (principalUpdatedAt < principalCreatedAt || principalVerifiedAt < principalCreatedAt || principalVerifiedAt > principalUpdatedAt) throw new Error('registry_principal_timestamp_invalid');
       break;
-    case 'providerModelDefinition':
+    case 'providerModelDefinition': {
       assertProvider(record.provider);
-      if (typeof record.providerModelId !== 'string' || !record.providerModelId.trim() || record.providerModelId.length > 160) throw new Error('registry_model_identity_invalid');
-      if (!['active', 'deprecated', 'disabled'].includes(record.modelLifecycleStatus)) throw new Error('registry_model_status_invalid');
+      const allowedFields = new Set([
+        'schemaVersion', 'type', 'id', 'provider', 'providerModelId', 'displayName', 'discoverySource',
+        'catalogVersion', 'contextLength', 'inputModalities', 'outputModalities', 'declaredCapabilities',
+        'capabilityEvidenceRefs', 'publicPricingEvidence', 'modelLifecycleStatus', 'firstDiscoveredAt', 'lastDiscoveredAt'
+      ]);
+      if (Object.keys(record).some((key) => !allowedFields.has(key))) throw new Error('registry_model_field_invalid');
+      if (typeof record.providerModelId !== 'string' || !record.providerModelId.trim() || record.providerModelId.length > 160 || /[\u0000-\u001f\u007f]/.test(record.providerModelId)) throw new Error('registry_model_identity_invalid');
+      if (typeof record.displayName !== 'string' || !record.displayName.trim() || record.displayName.length > 160) throw new Error('registry_model_display_name_invalid');
+      if (!MODEL_DISCOVERY_SOURCES.has(record.discoverySource)) throw new Error('registry_model_discovery_source_invalid');
+      if (typeof record.catalogVersion !== 'string' || !record.catalogVersion.trim() || record.catalogVersion.length > 80) throw new Error('registry_model_catalog_version_invalid');
+      if (!(record.contextLength === null || (Number.isSafeInteger(record.contextLength) && record.contextLength > 0 && record.contextLength <= 10000000))) throw new Error('registry_model_context_length_invalid');
+      assertStringList(record.inputModalities, MODEL_MODALITIES, 16, 'registry_model_input_modalities_invalid');
+      assertStringList(record.outputModalities, MODEL_MODALITIES, 16, 'registry_model_output_modalities_invalid');
+      assertStringList(record.declaredCapabilities, MODEL_DECLARED_CAPABILITIES, 32, 'registry_model_declared_capabilities_invalid');
+      assertSafeIdList(record.capabilityEvidenceRefs, 64, 'registry_model_capability_evidence_refs_invalid');
+      if (!Array.isArray(record.publicPricingEvidence) || record.publicPricingEvidence.length > 20) throw new Error('registry_model_pricing_evidence_invalid');
+      for (const evidence of record.publicPricingEvidence) {
+        assertObject(evidence, 'registry_model_pricing_evidence_invalid');
+        if (Object.keys(evidence).some((key) => !['source', 'sourceRef', 'currency', 'unit', 'inputPrice', 'outputPrice', 'checkedAt', 'expiresAt'].includes(key)) ||
+            !['provider_api', 'official_provider_pricing', 'public_catalog'].includes(evidence.source) ||
+            typeof evidence.sourceRef !== 'string' || !/^https:\/\//.test(evidence.sourceRef) || evidence.sourceRef.length > 2048 ||
+            typeof evidence.currency !== 'string' || !/^[A-Z]{3}$/.test(evidence.currency) ||
+            typeof evidence.unit !== 'string' || !evidence.unit.trim() || evidence.unit.length > 40) {
+          throw new Error('registry_model_pricing_evidence_invalid');
+        }
+        assertNonNegativeNumber(evidence.inputPrice, 'registry_model_pricing_value_invalid');
+        assertNonNegativeNumber(evidence.outputPrice, 'registry_model_pricing_value_invalid');
+        if (evidence.inputPrice === null && evidence.outputPrice === null) throw new Error('registry_model_pricing_value_invalid');
+        assertEvidenceFreshness(evidence.checkedAt, evidence.expiresAt, 'registry_model_pricing_freshness_invalid');
+      }
+      if (!MODEL_LIFECYCLE_STATES.has(record.modelLifecycleStatus)) throw new Error('registry_model_status_invalid');
+      const firstDiscoveredAt = assertDate(record.firstDiscoveredAt, 'registry_model_discovery_timestamp_invalid');
+      const lastDiscoveredAt = assertDate(record.lastDiscoveredAt, 'registry_model_discovery_timestamp_invalid');
+      if (lastDiscoveredAt < firstDiscoveredAt) throw new Error('registry_model_discovery_timestamp_invalid');
       break;
-    case 'connectionModelAccess':
+    }
+    case 'connectionModelAccess': {
+      const allowedFields = new Set([
+        'schemaVersion', 'type', 'id', 'providerConnectionId', 'providerModelDefinitionId', 'availability',
+        'accessSource', 'entitlementStatus', 'billingEvidence', 'lastDiscoveryAt', 'lastTest', 'lastTestedAt', 'accessExpiresAt'
+      ]);
+      if (Object.keys(record).some((key) => !allowedFields.has(key))) throw new Error('registry_model_access_field_invalid');
+      assertId(record.id);
       assertId(record.providerConnectionId);
       assertId(record.providerModelDefinitionId);
       if (!AVAILABILITY.has(record.availability)) throw new Error('registry_model_availability_invalid');
+      if (!ACCESS_SOURCES.has(record.accessSource)) throw new Error('registry_model_access_source_invalid');
+      if (!ENTITLEMENT_STATES.has(record.entitlementStatus)) throw new Error('registry_model_entitlement_invalid');
+      const lastDiscoveryAt = assertNullableDate(record.lastDiscoveryAt, 'registry_model_access_timestamp_invalid');
+      if (record.availability !== 'unknown' && (lastDiscoveryAt === null || record.accessSource === 'unknown')) {
+        throw new Error('registry_model_access_evidence_required');
+      }
+      assertNullableDate(record.accessExpiresAt, 'registry_model_access_timestamp_invalid');
+      if (!(record.billingEvidence === null || (record.billingEvidence && typeof record.billingEvidence === 'object' && !Array.isArray(record.billingEvidence)))) {
+        throw new Error('registry_model_billing_evidence_invalid');
+      }
+      if (record.billingEvidence !== null) {
+        const evidence = record.billingEvidence;
+        if (Object.keys(evidence).some((key) => !['source', 'planReference', 'modelIncluded', 'overageBehavior', 'quotaBucketRefs', 'checkedAt', 'expiresAt', 'confidence'].includes(key)) ||
+            !BILLING_EVIDENCE_SOURCES.has(evidence.source) ||
+            !(evidence.planReference === null || (typeof evidence.planReference === 'string' && evidence.planReference.length <= 160)) ||
+            typeof evidence.modelIncluded !== 'boolean' || !OVERAGE_BEHAVIORS.has(evidence.overageBehavior) ||
+            !CONFIDENCE.has(evidence.confidence)) throw new Error('registry_model_billing_evidence_invalid');
+        assertSafeIdList(evidence.quotaBucketRefs, 32, 'registry_model_billing_evidence_invalid');
+        assertEvidenceFreshness(evidence.checkedAt, evidence.expiresAt, 'registry_model_billing_evidence_freshness_invalid');
+      }
+      if (record.entitlementStatus !== 'unknown' && record.billingEvidence === null) throw new Error('registry_model_billing_evidence_required');
+      if (record.entitlementStatus === 'free_verified' || record.entitlementStatus === 'free_quota_limited') {
+        const evidence = record.billingEvidence;
+        if (!['provider_api', 'verified_owner_supplied'].includes(evidence.source) ||
+            typeof evidence.planReference !== 'string' || !evidence.planReference.trim() ||
+            evidence.confidence !== 'high' || evidence.modelIncluded !== true || evidence.overageBehavior !== 'hard_block') {
+          throw new Error('registry_model_free_entitlement_unverified');
+        }
+        if (record.entitlementStatus === 'free_quota_limited' && evidence.quotaBucketRefs.length === 0) {
+          throw new Error('registry_model_free_quota_scope_required');
+        }
+      }
+      if (record.lastTest === null) {
+        if (record.lastTestedAt !== null) throw new Error('registry_model_last_test_timestamp_invalid');
+      } else {
+        assertObject(record.lastTest, 'registry_model_last_test_invalid');
+        const test = record.lastTest;
+        if (Object.keys(test).some((key) => !['operation', 'ok', 'checkedAt', 'expiresAt', 'source', 'confidence'].includes(key)) ||
+            !MODEL_TEST_OPERATIONS.has(test.operation) || typeof test.ok !== 'boolean' ||
+            !['provider_api', 'validated_metadata'].includes(test.source) || !CONFIDENCE.has(test.confidence)) {
+          throw new Error('registry_model_last_test_invalid');
+        }
+        assertEvidenceFreshness(test.checkedAt, test.expiresAt, 'registry_model_last_test_freshness_invalid');
+        const testedAt = assertDate(test.checkedAt, 'registry_model_last_test_timestamp_invalid');
+        const lastTestedAt = assertDate(record.lastTestedAt, 'registry_model_last_test_timestamp_invalid');
+        if (testedAt !== lastTestedAt) throw new Error('registry_model_last_test_timestamp_invalid');
+      }
       break;
+    }
     case 'providerQuota': {
       assertProvider(record.provider);
       if (!['key', 'model', 'account', 'organization', 'project', 'workspace', 'provider_specific'].includes(record.scopeType) || !SUBJECT_TYPES.has(record.scopeRef?.type)) throw new Error('registry_quota_scope_invalid');
