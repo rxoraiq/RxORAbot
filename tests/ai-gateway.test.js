@@ -1267,6 +1267,21 @@ const connection = (id, provider = 'openrouter') => ({
   lastVerifiedAt: null
 });
 
+const modelDefinition = (id, providerModelId = `vendor/${id}`, provider = 'openrouter') => ({
+  schemaVersion: 1, type: 'providerModelDefinition', id, provider, providerModelId,
+  displayName: `Model ${id}`, discoverySource: 'public_catalog', catalogVersion: '2026-12',
+  contextLength: 128000, inputModalities: ['text'], outputModalities: ['text'],
+  declaredCapabilities: ['textChat'], capabilityEvidenceRefs: [], publicPricingEvidence: [],
+  modelLifecycleStatus: 'active', firstDiscoveredAt: stamp, lastDiscoveredAt: stamp
+});
+
+const connectionModelAccess = (id, providerConnectionId, providerModelDefinitionId) => ({
+  schemaVersion: 1, type: 'connectionModelAccess', id,
+  providerConnectionId, providerModelDefinitionId, availability: 'unknown',
+  accessSource: 'unknown', entitlementStatus: 'unknown', billingEvidence: null,
+  lastDiscoveryAt: null, lastTest: null, lastTestedAt: null, accessExpiresAt: null
+});
+
 test('registry foundation declares the accepted versioned record families', () => {
   assert.deepEqual(REGISTRY_RECORD_FAMILIES, [
     'providerConnection', 'providerPrincipal', 'providerModelDefinition', 'connectionModelAccess',
@@ -1384,6 +1399,466 @@ test('AIRegistry stores versioned records and updates derived indexes on upsert 
     type: 'providerConnection', identity: { id: first.id }
   });
   assert.equal((await repeatDelete.json()).deleted, false);
+});
+
+test('AIRegistry enforces provider-scoped model identity uniqueness atomically', async () => {
+  const binding = createRegistryBinding();
+  const first = modelDefinition('model-openrouter', 'vendor/shared-model', 'openrouter');
+
+  const firstSave = await registryInternalRequest(binding, '/registry/v1/record/put', {
+    record: first
+  });
+  assert.equal(firstSave.status, 200);
+
+  const duplicate = modelDefinition('model-duplicate', 'vendor/shared-model', 'openrouter');
+  const duplicateSave = await registryInternalRequest(binding, '/registry/v1/record/put', {
+    record: duplicate
+  });
+  assert.equal(duplicateSave.status, 409);
+  assert.equal((await duplicateSave.json()).error, 'registry_model_identity_conflict');
+  assert.equal(binding.storage.kv.get('providerModelDefinition:v1:model-duplicate'), undefined);
+
+  const otherProvider = modelDefinition('model-groq', 'vendor/shared-model', 'groq');
+  const otherProviderSave = await registryInternalRequest(binding, '/registry/v1/record/put', {
+    record: otherProvider
+  });
+  assert.equal(otherProviderSave.status, 200);
+
+  assert.deepEqual(
+    binding.storage.kv.get('providerModelIndex:v1:openrouter').recordKeys,
+    ['providerModelDefinition:v1:model-openrouter']
+  );
+  assert.deepEqual(
+    binding.storage.kv.get('providerModelIndex:v1:groq').recordKeys,
+    ['providerModelDefinition:v1:model-groq']
+  );
+});
+
+test('AIRegistry keeps a model definition natural identity immutable after creation', async () => {
+  const binding = createRegistryBinding();
+  const original = modelDefinition('stable-model', 'vendor/stable-model');
+
+  const saved = await registryInternalRequest(binding, '/registry/v1/record/put', {
+    record: original
+  });
+  assert.equal(saved.status, 200);
+
+  const attemptedRename = {
+    ...original,
+    providerModelId: 'vendor/renamed-model'
+  };
+  const rejected = await registryInternalRequest(binding, '/registry/v1/record/put', {
+    record: attemptedRename
+  });
+
+  assert.equal(rejected.status, 409);
+  assert.equal((await rejected.json()).error, 'registry_model_identity_immutable');
+  assert.deepEqual(
+    binding.storage.kv.get('providerModelDefinition:v1:stable-model'),
+    original
+  );
+});
+
+test('AIRegistry validates ConnectionModelAccess references and provider identity atomically', async () => {
+  const binding = createRegistryBinding();
+  const connectionA = connection('connection-a', 'openrouter');
+  const connectionB = connection('connection-b', 'groq');
+  const model = modelDefinition('model-a', 'vendor/model-a', 'openrouter');
+
+  for (const record of [connectionA, connectionB, model]) {
+    const response = await registryInternalRequest(binding, '/registry/v1/record/put', {
+      record
+    });
+    assert.equal(response.status, 200);
+  }
+
+  const missingConnection = connectionModelAccess(
+    'access-missing-connection', 'missing-connection', 'model-a'
+  );
+  const missingConnectionResponse = await registryInternalRequest(
+    binding, '/registry/v1/record/put', { record: missingConnection }
+  );
+  assert.equal(missingConnectionResponse.status, 409);
+  assert.equal(
+    (await missingConnectionResponse.json()).error,
+    'registry_model_access_connection_not_found'
+  );
+
+  const missingModel = connectionModelAccess(
+    'access-missing-model', 'connection-a', 'missing-model'
+  );
+  const missingModelResponse = await registryInternalRequest(
+    binding, '/registry/v1/record/put', { record: missingModel }
+  );
+  assert.equal(missingModelResponse.status, 409);
+  assert.equal(
+    (await missingModelResponse.json()).error,
+    'registry_model_access_model_not_found'
+  );
+
+  const mismatchedProvider = connectionModelAccess(
+    'access-provider-mismatch', 'connection-b', 'model-a'
+  );
+  const mismatchResponse = await registryInternalRequest(
+    binding, '/registry/v1/record/put', { record: mismatchedProvider }
+  );
+  assert.equal(mismatchResponse.status, 409);
+  assert.equal(
+    (await mismatchResponse.json()).error,
+    'registry_model_access_provider_mismatch'
+  );
+
+  assert.equal(
+    binding.storage.kv.get('connectionModelAccess:v1:connection-a:model-a'),
+    undefined
+  );
+  assert.equal(
+    binding.storage.kv.get('connectionModelAccess:v1:connection-b:model-a'),
+    undefined
+  );
+  assert.equal(
+    binding.storage.kv.get('connectionModelAccessIndex:v1:connection-a'),
+    undefined
+  );
+
+  const validAccess = connectionModelAccess(
+    'access-valid', 'connection-a', 'model-a'
+  );
+  const validResponse = await registryInternalRequest(
+    binding, '/registry/v1/record/put', { record: validAccess }
+  );
+  assert.equal(validResponse.status, 200);
+  assert.deepEqual(
+    binding.storage.kv.get('connectionModelAccessIndex:v1:connection-a').recordKeys,
+    ['connectionModelAccess:v1:connection-a:model-a']
+  );
+});
+
+test('AIRegistry prevents parent changes and deletion while model access records reference them', async () => {
+  const binding = createRegistryBinding();
+  const connectionA = connection('linked-connection', 'openrouter');
+  const model = modelDefinition('linked-model', 'vendor/linked-model', 'openrouter');
+  const access = connectionModelAccess(
+    'linked-access', 'linked-connection', 'linked-model'
+  );
+
+  for (const record of [connectionA, model, access]) {
+    const response = await registryInternalRequest(binding, '/registry/v1/record/put', {
+      record
+    });
+    assert.equal(response.status, 200);
+  }
+
+  const changedConnection = { ...connectionA, provider: 'groq' };
+  const blockedUpdate = await registryInternalRequest(
+    binding, '/registry/v1/record/put', { record: changedConnection }
+  );
+  assert.equal(blockedUpdate.status, 409);
+  assert.equal(
+    (await blockedUpdate.json()).error,
+    'registry_model_access_provider_immutable'
+  );
+  assert.equal(
+    binding.storage.kv.get('providerConnection:v1:linked-connection').provider,
+    'openrouter'
+  );
+
+  const blockedConnectionDelete = await registryInternalRequest(
+    binding, '/registry/v1/record/delete', {
+      type: 'providerConnection', identity: { id: 'linked-connection' }
+    }
+  );
+  assert.equal(blockedConnectionDelete.status, 409);
+  assert.equal(
+    (await blockedConnectionDelete.json()).error,
+    'registry_model_access_references_connection'
+  );
+
+  const blockedModelDelete = await registryInternalRequest(
+    binding, '/registry/v1/record/delete', {
+      type: 'providerModelDefinition', identity: { id: 'linked-model' }
+    }
+  );
+  assert.equal(blockedModelDelete.status, 409);
+  assert.equal(
+    (await blockedModelDelete.json()).error,
+    'registry_model_access_references_model'
+  );
+
+  const accessDelete = await registryInternalRequest(
+    binding, '/registry/v1/record/delete', {
+      type: 'connectionModelAccess',
+      identity: {
+        providerConnectionId: 'linked-connection',
+        providerModelDefinitionId: 'linked-model'
+      }
+    }
+  );
+  assert.equal(accessDelete.status, 200);
+  assert.equal((await accessDelete.json()).deleted, true);
+
+  const connectionDelete = await registryInternalRequest(
+    binding, '/registry/v1/record/delete', {
+      type: 'providerConnection', identity: { id: 'linked-connection' }
+    }
+  );
+  assert.equal(connectionDelete.status, 200);
+  assert.equal((await connectionDelete.json()).deleted, true);
+
+  const modelDelete = await registryInternalRequest(
+    binding, '/registry/v1/record/delete', {
+      type: 'providerModelDefinition', identity: { id: 'linked-model' }
+    }
+  );
+  assert.equal(modelDelete.status, 200);
+  assert.equal((await modelDelete.json()).deleted, true);
+});
+
+test('AIRegistry preserves globally unique access IDs and protects typed quota references', async () => {
+  const binding = createRegistryBinding();
+
+  const connectionA = connection('ref-connection-a', 'openrouter');
+  const connectionB = connection('ref-connection-b', 'openrouter');
+  const modelA = modelDefinition('ref-model-a', 'vendor/ref-model-a', 'openrouter');
+  const modelB = modelDefinition('ref-model-b', 'vendor/ref-model-b', 'openrouter');
+
+  for (const record of [connectionA, connectionB, modelA, modelB]) {
+    const response = await registryInternalRequest(binding, '/registry/v1/record/put', {
+      record
+    });
+    assert.equal(response.status, 200);
+  }
+
+  const access = connectionModelAccess(
+    'stable-access-id', 'ref-connection-a', 'ref-model-a'
+  );
+
+  const created = await registryInternalRequest(binding, '/registry/v1/record/put', {
+    record: access
+  });
+  assert.equal(created.status, 200);
+
+  const duplicateId = connectionModelAccess(
+    'stable-access-id', 'ref-connection-b', 'ref-model-b'
+  );
+
+  const duplicate = await registryInternalRequest(binding, '/registry/v1/record/put', {
+    record: duplicateId
+  });
+  assert.equal(duplicate.status, 409);
+  assert.equal(
+    (await duplicate.json()).error,
+    'registry_model_access_identity_conflict'
+  );
+  assert.equal(
+    binding.storage.kv.get('connectionModelAccess:v1:ref-connection-b:ref-model-b'),
+    undefined
+  );
+  assert.equal(
+    binding.storage.kv.get('connectionModelAccessIndex:v1:ref-connection-b'),
+    undefined
+  );
+
+  const renamed = {
+    ...access,
+    id: 'renamed-access-id'
+  };
+
+  const rename = await registryInternalRequest(binding, '/registry/v1/record/put', {
+    record: renamed
+  });
+  assert.equal(rename.status, 409);
+  assert.equal(
+    (await rename.json()).error,
+    'registry_model_access_identity_immutable'
+  );
+  assert.deepEqual(
+    binding.storage.kv.get('connectionModelAccess:v1:ref-connection-a:ref-model-a'),
+    access
+  );
+
+  const orphanBinding = {
+    schemaVersion: 1,
+    type: 'quotaBucketBinding',
+    subjectType: 'connectionModelAccess',
+    subjectId: 'missing-access-id',
+    quotaBucketId: 'orphan-bucket'
+  };
+
+  const orphanBindingResponse = await registryInternalRequest(
+    binding, '/registry/v1/record/put', { record: orphanBinding }
+  );
+  assert.equal(orphanBindingResponse.status, 409);
+  assert.equal(
+    (await orphanBindingResponse.json()).error,
+    'registry_model_access_quota_binding_subject_not_found'
+  );
+  assert.equal(
+    binding.storage.kv.get(
+      'quotaBucketBinding:v1:connectionModelAccess:missing-access-id:orphan-bucket'
+    ),
+    undefined
+  );
+
+  const bindingRecord = {
+    schemaVersion: 1,
+    type: 'quotaBucketBinding',
+    subjectType: 'connectionModelAccess',
+    subjectId: 'stable-access-id',
+    quotaBucketId: 'access-bucket'
+  };
+
+  const bindingSave = await registryInternalRequest(binding, '/registry/v1/record/put', {
+    record: bindingRecord
+  });
+  assert.equal(bindingSave.status, 200);
+
+  const blockedByBinding = await registryInternalRequest(
+    binding, '/registry/v1/record/delete', {
+      type: 'connectionModelAccess',
+      identity: {
+        providerConnectionId: 'ref-connection-a',
+        providerModelDefinitionId: 'ref-model-a'
+      }
+    }
+  );
+  assert.equal(blockedByBinding.status, 409);
+  assert.equal(
+    (await blockedByBinding.json()).error,
+    'registry_model_access_references_quota_binding'
+  );
+
+  const bindingDelete = await registryInternalRequest(
+    binding, '/registry/v1/record/delete', {
+      type: 'quotaBucketBinding',
+      identity: {
+        subjectType: 'connectionModelAccess',
+        subjectId: 'stable-access-id',
+        quotaBucketId: 'access-bucket'
+      }
+    }
+  );
+  assert.equal(bindingDelete.status, 200);
+  assert.equal((await bindingDelete.json()).deleted, true);
+
+  const orphanQuota = {
+    schemaVersion: 1,
+    type: 'providerQuota',
+    id: 'missing-access-quota',
+    provider: 'openrouter',
+    scopeType: 'model',
+    scopeRef: {
+      type: 'connectionModelAccess',
+      id: 'missing-access-id'
+    },
+    limitType: 'requests',
+    unit: 'requests',
+    window: 'daily',
+    limit: 100,
+    remaining: null,
+    observedAt: stamp,
+    expiresAt: '2026-12-10T13:00:00.000Z',
+    confidence: 'high'
+  };
+
+  const orphanQuotaResponse = await registryInternalRequest(
+    binding, '/registry/v1/record/put', { record: orphanQuota }
+  );
+  assert.equal(orphanQuotaResponse.status, 409);
+  assert.equal(
+    (await orphanQuotaResponse.json()).error,
+    'registry_model_access_provider_quota_scope_not_found'
+  );
+  assert.equal(
+    binding.storage.kv.get('providerQuota:v1:missing-access-quota'),
+    undefined
+  );
+
+  const wrongProviderQuota = {
+    ...orphanQuota,
+    id: 'wrong-provider-access-quota',
+    provider: 'groq',
+    scopeRef: {
+      type: 'connectionModelAccess',
+      id: 'stable-access-id'
+    }
+  };
+
+  const wrongProviderResponse = await registryInternalRequest(
+    binding, '/registry/v1/record/put', { record: wrongProviderQuota }
+  );
+  assert.equal(wrongProviderResponse.status, 409);
+  assert.equal(
+    (await wrongProviderResponse.json()).error,
+    'registry_model_access_provider_quota_provider_mismatch'
+  );
+  assert.equal(
+    binding.storage.kv.get('providerQuota:v1:wrong-provider-access-quota'),
+    undefined
+  );
+
+  const quota = {
+    schemaVersion: 1,
+    type: 'providerQuota',
+    id: 'access-quota',
+    provider: 'openrouter',
+    scopeType: 'model',
+    scopeRef: {
+      type: 'connectionModelAccess',
+      id: 'stable-access-id'
+    },
+    limitType: 'requests',
+    unit: 'requests',
+    window: 'daily',
+    limit: 100,
+    remaining: null,
+    observedAt: stamp,
+    expiresAt: '2026-12-10T13:00:00.000Z',
+    confidence: 'high'
+  };
+
+  const quotaSave = await registryInternalRequest(binding, '/registry/v1/record/put', {
+    record: quota
+  });
+  assert.equal(quotaSave.status, 200);
+
+  const blockedByQuota = await registryInternalRequest(
+    binding, '/registry/v1/record/delete', {
+      type: 'connectionModelAccess',
+      identity: {
+        providerConnectionId: 'ref-connection-a',
+        providerModelDefinitionId: 'ref-model-a'
+      }
+    }
+  );
+  assert.equal(blockedByQuota.status, 409);
+  assert.equal(
+    (await blockedByQuota.json()).error,
+    'registry_model_access_references_provider_quota'
+  );
+
+  const quotaDelete = await registryInternalRequest(binding, '/registry/v1/record/delete', {
+    type: 'providerQuota',
+    identity: { id: 'access-quota' }
+  });
+  assert.equal(quotaDelete.status, 200);
+  assert.equal((await quotaDelete.json()).deleted, true);
+
+  const finalDelete = await registryInternalRequest(
+    binding, '/registry/v1/record/delete', {
+      type: 'connectionModelAccess',
+      identity: {
+        providerConnectionId: 'ref-connection-a',
+        providerModelDefinitionId: 'ref-model-a'
+      }
+    }
+  );
+  assert.equal(finalDelete.status, 200);
+  assert.equal((await finalDelete.json()).deleted, true);
+  assert.equal(
+    binding.storage.kv.get('connectionModelAccessIndex:v1:ref-connection-a'),
+    undefined
+  );
 });
 
 test('AIRegistry record listing is bounded and uses stable startAfter pagination', async () => {
