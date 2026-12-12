@@ -515,3 +515,295 @@ provider APIs and model metadata can change.
 
 No provider credentials or live model-list calls were used in this
 design review.
+
+## 15. Implementation-critical review clarifications
+
+This section records the implementation constraints identified by the
+repository-level design review. It supplements Sections 5–11 and is
+binding for B6.1/B6.2 implementation. It does not authorize deployment.
+
+### 15.1 Preserve existing registry identity and storage invariants
+
+The current registry storage families use different key structures:
+
+- `ProviderModelDefinition` is stored by its internal `id`.
+- `ConnectionModelAccess` is stored by the composite
+  `(providerConnectionId, providerModelDefinitionId)` key.
+- The current model index groups model definitions by provider; it is
+  not a direct unique index on `providerModelId`.
+- B5B enforces exact provider/model natural-identity uniqueness and
+  globally unique immutable `ConnectionModelAccess.id` values.
+
+The B6 batch-upsert operation must therefore:
+
+1. Validate the entire incoming batch before entering the transaction.
+2. Reject duplicate `(provider, providerModelId)` tuples inside the
+   incoming batch.
+3. In one `transactionSync()` operation, read and validate the existing
+   model-definition family once, enforcing the existing 5,000-record
+   ceiling.
+4. Build an exact tuple lookup using an unambiguous representation such
+   as `JSON.stringify([provider, providerModelId])`. Do not construct
+   tuple keys by concatenating unescaped provider/model strings with a
+   delimiter.
+5. Reuse the existing canonical internal `id` and
+   `firstDiscoveredAt` when the natural identity already exists.
+6. Generate an internal ID only for a genuinely new natural identity.
+   `crypto.randomUUID()` is compatible with the current `SAFE_ID`
+   character/length contract. Check the generated ID for collision
+   before writing; a collision must fail safely without partial writes.
+7. Update the in-memory identity map as new records are staged so that
+   a duplicate cannot be introduced later in the same batch.
+8. Apply canonical writes and all derived-index changes within the
+   same transaction. No `fetch`, network operation, `await`, or other
+   asynchronous operation may occur inside `transactionSync()`.
+
+The batch implementation must preserve the B5B invariant without
+repeating a full 5,000-record uniqueness scan independently for every
+one of up to 200 records. A single validated snapshot and exact
+in-memory identity map should provide the batch lookup; the final
+storage checks must still reject any duplicate identity.
+
+For `ConnectionModelAccess`, the composite storage identity must remain
+the exact connection/model pair. When updating an existing pair, retain
+its existing `id`. When creating a new pair, generate a safe unique ID
+and enforce the existing global-ID and reference checks. The provider
+of the referenced connection and model must still match.
+
+### 15.2 Non-destructive metadata merge for existing model definitions
+
+The normalization rules in Section 7 apply differently to new records
+and existing records.
+
+For a new model definition:
+
+- Missing `contextLength` is `null`.
+- Missing modality/capability metadata uses the schema's empty-array
+  representation.
+- Missing pricing/capability evidence is represented as no evidence.
+- The local adapter-version marker may be used when the upstream
+  version is not documented.
+
+For an existing model definition:
+
+- A field omitted by the latest provider response must not erase a
+  previously known value.
+- Missing context metadata must not replace a previously known context
+  length with `null`.
+- Missing or non-informative modality/capability metadata must not
+  replace previously known non-empty arrays with empty arrays.
+- Missing pricing/capability evidence must not erase previously stored
+  evidence merely because the latest endpoint did not return it.
+- An absent upstream catalog version must not downgrade an existing
+  documented version to the local adapter marker.
+- Existing lifecycle state must not be reset or reactivated because a
+  response omitted lifecycle fields.
+- A value may be cleared or replaced only when the adapter has an
+  explicit, documented source signal whose meaning supports that change.
+
+The merge must preserve `firstDiscoveredAt` and update
+`lastDiscoveredAt` monotonically. Stale observations must not overwrite
+newer stored metadata. Evidence freshness remains a separate decision:
+preserving historical evidence does not make expired evidence current.
+
+### 15.3 Non-destructive ConnectionModelAccess updates
+
+The defaults in Section 8 are initialization defaults, not values to
+blindly rewrite on every discovery.
+
+For a newly created access record, the safe initial billing/test state
+is:
+
+- `entitlementStatus: unknown`;
+- `billingEvidence: null`;
+- `lastTest: null`;
+- `lastTestedAt: null`.
+
+When an existing access record is refreshed by discovery, discovery
+must not erase independent evidence already stored by another reviewed
+workflow. Unless a separate validated billing/test workflow explicitly
+updates that evidence, preserve:
+
+- `entitlementStatus`;
+- `billingEvidence`;
+- `lastTest`;
+- `lastTestedAt`;
+- `accessExpiresAt`;
+- the existing access record `id`.
+
+Discovery may update the observation fields it actually establishes:
+`availability`, `accessSource`, and `lastDiscoveryAt`.
+
+The value `availability: available` has a deliberately narrow meaning:
+the exact model identifier was returned by an authenticated endpoint
+whose documented response scope is specific to the ProviderConnection
+being checked. It means “listed as available by that provider endpoint
+at this observation time.” It does not mean:
+
+- a chat-completion request was successfully tested;
+- every operation or modality is supported;
+- the account has free entitlement;
+- quota is sufficient;
+- the model is eligible for routing or automatic activation.
+
+If a provider endpoint cannot establish connection-scoped availability,
+it must not create or promote a ConnectionModelAccess record from that
+response. A public/global catalog never establishes connection access.
+
+Absence from a partial or non-authoritative listing must not change
+existing access to `unavailable`.
+
+### 15.4 Provider-global versus account-specific model scope
+
+`ProviderModelDefinition` is a provider-wide record. It must not become
+a container for account-private model metadata merely because an
+authenticated connection can see that model.
+
+Each adapter must classify returned entries using documented response
+fields into:
+
+- provider-global model definitions suitable for the shared provider
+  catalog; or
+- account/organization/project-specific entries that cannot safely be
+  represented as a provider-wide definition under the current schema.
+
+Account-specific or private/fine-tuned entries must be skipped from the
+shared `ProviderModelDefinition` catalog or held in a non-published
+review-only result until an appropriately scoped schema is designed.
+Do not place raw account identifiers into model records, logs, or
+owner responses.
+
+This requirement is particularly important for response variants such
+as Mistral's documented `BaseModelCard | FTModelCard`. The adapter must
+define and test how fine-tuned entries are treated. It must also treat
+ownership/scope fields conservatively: an undocumented or ambiguous
+scope must not be silently classified as provider-global.
+
+Tests must cover global base models, account-specific/fine-tuned models,
+ambiguous ownership metadata, and the absence of cross-connection
+exposure.
+
+### 15.5 Explicit byte limits for the internal batch RPC
+
+The existing `readRegistryInternalBody()` helper currently parses JSON
+directly. It does not provide the bounded streaming byte reader needed
+for a model batch.
+
+B6 must not reuse that unbounded parsing path for the new batch route.
+
+Add a dedicated internal batch reader that:
+
+- requires JSON content type;
+- rejects an excessive declared `Content-Length` early;
+- reads the request stream incrementally;
+- cancels the stream as soon as the configured maximum is exceeded;
+- rejects malformed JSON and non-object payloads;
+- enforces a maximum serialized batch body of 2 MiB;
+- enforces no more than 200 model definitions per batch.
+
+The Worker must apply the same serialized-byte limit before sending the
+internal Durable Object request. A 200-record batch that exceeds the
+byte limit must fail before any storage transaction begins.
+
+Keep the existing owner request-body limit and the general provider
+response limit unchanged. The dedicated provider catalog response
+reader remains separately bounded at 2 MiB per page.
+
+### 15.6 Total discovery-run budget and resumable pagination
+
+The 20-second provider-page timeout is a per-request timeout, not a
+complete invocation budget.
+
+B6 should define an overall discovery-run wall-clock budget of 30 seconds, in addition to the per-provider-request timeout and the
+5,000-record ceiling.
+
+Before starting another provider page, the Worker must check the
+remaining run budget. If the budget is exhausted, return `partial`
+with a validated continuation cursor when the provider documents
+resumable pagination. Do not wait for long provider-supplied retry
+windows inside a Worker invocation.
+
+Each adapter must explicitly declare whether its documented endpoint
+supports cursor, offset, or no pagination. Do not invent cursor
+parameters for providers that do not document them. For a provider
+without documented pagination, process only the bounded response it
+actually returns; an oversized or incomplete response must not be
+treated as a complete catalog.
+
+### 15.7 Page completion and partial persistence semantics
+
+A provider page must be fully parsed, schema-validated, and normalized
+before its persistence operation begins.
+
+The model-definition batch is committed atomically. Any invalid model,
+identity conflict, or index failure rolls back the entire model batch
+for that page.
+
+Where connection-scoped access writes are applicable, their outcome
+must be tracked separately from global model-definition persistence.
+A page is reported as fully completed only after all required writes
+for that page have succeeded.
+
+If model definitions were committed but one or more corresponding
+access writes failed:
+
+- return `partial`, not `completed`;
+- report model-definition counts and access-write counts separately;
+- do not advance the continuation cursor beyond the incomplete page;
+- allow that same page to be safely retried;
+- ensure repeated model and access upserts remain idempotent;
+- do not delete, deactivate, or downgrade records as compensation.
+
+For a public/global catalog with no access writes, successful atomic
+model-definition persistence is sufficient to complete the page.
+
+### 15.8 OpenRouter full-catalog query behavior
+
+The OpenRouter Models API documents `offset` and `limit` pagination.
+Its `limit` maximum is 1,000. The API also documents
+`output_modalities`, whose default is `text` and which accepts `all`.
+
+For B6.2, if the purpose is to synchronize the full public catalog,
+the adapter must explicitly request `output_modalities=all` and use
+bounded `offset`/`limit` values no greater than the RxORA page ceiling.
+
+If the adapter intentionally requests only a subset, that subset must
+be declared in the sync result and must not be represented as a
+complete provider catalog.
+
+A zero price in public catalog metadata remains a pricing observation;
+it is not account-specific free entitlement evidence.
+
+### 15.9 Additional B6 acceptance tests
+
+In addition to Section 11, tests must prove:
+
+- updating an existing model with omitted metadata preserves known
+  metadata and evidence;
+- creating a new model initializes unknown metadata safely;
+- a provider response cannot erase existing access billing evidence;
+- a provider response cannot erase existing model-test evidence;
+- existing model-definition and access IDs remain stable across syncs;
+- generated IDs satisfy the existing ID contract and collisions fail
+  safely;
+- batch natural-identity lookup is bounded and does not repeat a full
+  registry scan for every record;
+- account-specific/fine-tuned entries cannot leak into the global
+  provider catalog;
+- `availability: available` does not set test, billing, free, quota,
+  or routing eligibility;
+- internal batch JSON exceeds neither the body-byte nor record limit;
+- total run-budget exhaustion returns a resumable partial result;
+- OpenRouter requests `output_modalities=all` for full-catalog mode;
+- no undocumented pagination parameter is sent to any provider;
+- a failure in access persistence leaves the page resumable and does
+  not report the whole page as completed.
+
+These clarifications are documentation-level acceptance requirements.
+They do not change existing Registry v2 data, existing provider
+endpoints, Durable Object migrations, production secrets, or deployed
+Worker behavior.
+
+B6.1 remains a separate reviewed implementation PR. B6.2 remains
+separate. No implementation, deployment, migration, production write,
+or merge is authorized by this addendum.
