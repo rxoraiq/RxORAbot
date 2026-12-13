@@ -165,6 +165,21 @@ test('Cloudflare Worker enables redirect:error before its default compatibility 
   }
 });
 
+test('provider connection and principal secrets are declared and checked before deployment', () => {
+  const config = JSON.parse(readFileSync(
+    new URL('../cloudflare/ai-gateway/wrangler.jsonc', import.meta.url),
+    'utf8'
+  ));
+  const workflow = readFileSync(
+    new URL('../.github/workflows/deploy-ai-gateway.yml', import.meta.url),
+    'utf8'
+  );
+  for (const name of ['OWNER_TELEGRAM_IDS', 'VAULT_ENCRYPTION_KEY', 'PROVIDER_FINGERPRINT_KEYRING']) {
+    assert.ok(config.secrets?.required?.includes(name), name + ' must be declared as a required Worker secret');
+    assert.ok(workflow.includes(name), name + ' must be checked by the deployment preflight');
+  }
+});
+
 test('Telegram third-party Ed25519 validation verifies raw initData and numeric user identity', async () => {
   const nowSeconds = Math.floor(Date.now() / 1000);
   const result = await validateTelegramInitData(createInitData({ authDate: nowSeconds }), BOT_ID, { ...telegramOptions, nowSeconds });
