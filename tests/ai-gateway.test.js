@@ -2524,6 +2524,61 @@ test('ConnectionModelAccess FREE_ONLY evidence must be current, high-confidence 
   }), /registry_model_last_test_invalid/);
 });
 
+test('AIRegistry refuses a model-definition batch that would exceed the 5,000-record family limit atomically', async () => {
+  const binding = createRegistryBinding();
+  for (let index = 0; index < 5000; index += 1) {
+    const record = modelDefinition(`capacity-model-${index}`, `vendor/capacity-${index}`, 'groq');
+    binding.storage.kv.put(registryRecordStorageKey('providerModelDefinition', record), record);
+  }
+
+  const response = await registryInternalRequest(
+    binding,
+    '/registry/v1/provider-model-definitions/upsert-batch',
+    { provider: 'groq', models: [providerModelBatchInput('capacity-new-model', 'vendor/capacity-new-model')] }
+  );
+  const payload = await response.json();
+  assert.equal(response.status, 413);
+  assert.equal(payload.error, 'registry_rebuild_limit_exceeded');
+  assert.equal(binding.storage.kv.list({ prefix: 'providerModelDefinition:v1:', limit: 5001 }).size, 5000);
+  assert.equal(binding.storage.kv.get('providerModelDefinition:v1:capacity-new-model'), undefined);
+});
+
+test('AIRegistry refuses a ConnectionModelAccess batch that would exceed the 5,000-record family limit atomically', async () => {
+  const binding = createRegistryBinding();
+  const ownerConnection = connection('capacity-owner-connection', 'groq');
+  const targetModel = modelDefinition('capacity-target-model', 'vendor/capacity-target-model', 'groq');
+  binding.storage.kv.put(registryRecordStorageKey('providerConnection', ownerConnection), ownerConnection);
+  binding.storage.kv.put(registryRecordStorageKey('providerModelDefinition', targetModel), targetModel);
+
+  for (let index = 0; index < 5000; index += 1) {
+    const record = connectionModelAccess(
+      `capacity-access-${index}`,
+      `unrelated-connection-${index}`,
+      `unrelated-model-${index}`
+    );
+    binding.storage.kv.put(registryRecordStorageKey('connectionModelAccess', record), record);
+  }
+
+  const response = await registryInternalRequest(
+    binding,
+    '/registry/v1/connection-model-access/discovery-upsert-batch',
+    {
+      providerConnectionId: ownerConnection.id,
+      provider: 'groq',
+      observedAt: '2026-12-13T12:00:00.000Z',
+      models: [{ providerModelDefinitionId: targetModel.id, providerModelId: targetModel.providerModelId }]
+    }
+  );
+  const payload = await response.json();
+  assert.equal(response.status, 413);
+  assert.equal(payload.error, 'registry_rebuild_limit_exceeded');
+  assert.equal(binding.storage.kv.list({ prefix: 'connectionModelAccess:v1:', limit: 5001 }).size, 5000);
+  assert.equal(binding.storage.kv.get(registryRecordStorageKey('connectionModelAccess', {
+    providerConnectionId: ownerConnection.id,
+    providerModelDefinitionId: targetModel.id
+  })), undefined);
+});
+
 test('AIRegistry atomically upserts provider model definitions in bounded batches', async () => {
   const binding = createRegistryBinding();
   const inputs = Array.from({ length: 20 }, (_, index) =>

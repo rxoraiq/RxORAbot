@@ -191,6 +191,15 @@ function validateListPayload(payload) {
 }
 
 function classifyModel(provider, model) {
+  if (provider === 'groq') {
+    if (typeof model.owned_by !== 'string' || !model.owned_by.trim()) {
+      fail('provider_model_owner_invalid');
+    }
+
+    // Groq customer LoRA models use ft: IDs and must not enter the provider-global catalog.
+    if (model.id.startsWith('ft:')) return 'account_specific';
+  }
+
   if (provider === 'openai') {
     if (typeof model.owned_by !== 'string' || !model.owned_by) {
       fail('provider_model_owner_invalid');

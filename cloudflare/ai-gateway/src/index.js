@@ -1933,6 +1933,14 @@ export class AIRegistry {
             existingIds.add(access.id);
           }
 
+          const newAccessCount = incomingModels.reduce((count, incoming) => {
+            const pair = JSON.stringify([body.providerConnectionId, incoming.providerModelDefinitionId]);
+            return count + (existingByPair.has(pair) ? 0 : 1);
+          }, 0);
+          if (entries.length + newAccessCount > MAX_REGISTRY_STORAGE_RECORDS) {
+            throw new Error('registry_rebuild_limit_exceeded');
+          }
+
           let created = 0;
           let updated = 0;
           let unchanged = 0;
@@ -2093,6 +2101,14 @@ export class AIRegistry {
             }
 
             existingByIdentity.set(identity, existing);
+          }
+
+          const newModelCount = incomingModels.reduce((count, incoming) => {
+            const identity = modelDefinitionNaturalIdentity(incoming.provider, incoming.providerModelId);
+            return count + (existingByIdentity.has(identity) ? 0 : 1);
+          }, 0);
+          if (entries.length + newModelCount > MAX_REGISTRY_STORAGE_RECORDS) {
+            throw new Error('registry_rebuild_limit_exceeded');
           }
 
           const reservedIds = new Set();

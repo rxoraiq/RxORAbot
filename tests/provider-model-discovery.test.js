@@ -78,6 +78,32 @@ test('OpenAI shutdown dates produce explicit lifecycle states', () => {
   );
 });
 
+test('Groq excludes customer-specific LoRA fine-tuned models from the provider-global catalog', () => {
+  const result = normalizeProviderModelList('groq', list([
+    {
+      id: 'llama-3.1-8b-instant', object: 'model', owned_by: 'Meta', active: true,
+      context_window: 131072
+    },
+    {
+      id: 'ft:llama-3.1-8b-instant:org_01hqed9y3fexcrngzqm9qh6ya9/my-lora-adapter',
+      object: 'model', owned_by: 'Meta', active: true, context_window: 131072
+    }
+  ]), { now: NOW });
+
+  assert.equal(result.models.length, 1);
+  assert.equal(result.models[0].providerModelId, 'llama-3.1-8b-instant');
+  assert.equal(result.skippedAccountSpecific, 1);
+});
+
+test('Groq rejects model entries with missing or ambiguous owner metadata', () => {
+  assert.throws(
+    () => normalizeProviderModelList('groq', list([
+      { id: 'ownerless-model', active: true }
+    ]), { now: NOW }),
+    /provider_model_owner_invalid/
+  );
+});
+
 test('Groq maps context metadata and explicit active state without inventing modalities', () => {
   const result = normalizeProviderModelList('groq', list([
     {
@@ -308,6 +334,69 @@ test('fetch adapter uses fixed endpoint and never exposes provider credentials i
       return true;
     }
   );
+});
+
+test('provider catalog fetch fails closed without retries for auth, rate-limit, server and network errors', async () => {
+  for (const status of [401, 403, 429, 500, 503]) {
+    let calls = 0;
+    await assert.rejects(
+      fetchProviderModelCatalog('groq', 'secret-provider-key-123', {
+        fetchImpl: async () => {
+          calls += 1;
+          return new Response('provider-secret-body', { status });
+        }
+      }),
+      (error) => {
+        assert.equal(error.message, 'provider_model_http_error');
+        assert.equal(error.message.includes('secret-provider-key-123'), false);
+        assert.equal(error.message.includes('provider-secret-body'), false);
+        return true;
+      }
+    );
+    assert.equal(calls, 1);
+  }
+
+  let networkCalls = 0;
+  await assert.rejects(
+    fetchProviderModelCatalog('groq', 'secret-provider-key-123', {
+      fetchImpl: async () => {
+        networkCalls += 1;
+        throw new Error('secret-provider-key-123 network detail');
+      }
+    }),
+    (error) => {
+      assert.equal(error.message, 'provider_model_request_failed');
+      assert.equal(error.message.includes('secret-provider-key-123'), false);
+      return true;
+    }
+  );
+  assert.equal(networkCalls, 1);
+});
+
+test('provider catalog fetch forwards abort cancellation and sanitizes abort failures', async () => {
+  const controller = new AbortController();
+  let capturedSignal;
+
+  await assert.rejects(
+    fetchProviderModelCatalog('groq', 'secret-provider-key-123', {
+      signal: controller.signal,
+      fetchImpl: async (request) => {
+        capturedSignal = request.signal;
+        assert.ok(capturedSignal instanceof AbortSignal);
+        assert.equal(capturedSignal.aborted, false);
+        controller.abort();
+        assert.equal(capturedSignal.aborted, true);
+        throw new DOMException('secret-provider-key-123 aborted', 'AbortError');
+      }
+    }),
+    (error) => {
+      assert.equal(error.message, 'provider_model_request_failed');
+      assert.equal(error.message.includes('secret-provider-key-123'), false);
+      return true;
+    }
+  );
+  assert.ok(capturedSignal instanceof AbortSignal);
+  assert.equal(capturedSignal.aborted, true);
 });
 
 test('adapter budgets are bounded and non-paginated in this cohort', () => {
