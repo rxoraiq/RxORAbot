@@ -289,10 +289,13 @@ export default function App() {
   const [providerConnections,setProviderConnections] = useState<ProviderConnectionSummary[]>([]);
   const [openRouterApiKey,setOpenRouterApiKey] = useState('');
   const [openRouterConnectionId,setOpenRouterConnectionId] = useState('');
+  const [togetherApiKey,setTogetherApiKey] = useState('');
+  const [togetherConnectionId,setTogetherConnectionId] = useState('');
   const [providerDirectory,setProviderDirectory] = useState<ProviderDirectoryEntry[]>([]);
   const [providerDirectorySources,setProviderDirectorySources] = useState<ProviderDirectorySource[]>([]);
   const [providerDirectorySearch,setProviderDirectorySearch] = useState('');
   const [catalogSyncResult,setCatalogSyncResult] = useState('');
+  const [togetherCatalogSyncResult,setTogetherCatalogSyncResult] = useState('');
   const [aiGatewayStatus,setAiGatewayStatus] = useState<'unknown'|'online'|'offline'>('unknown');
   const [aiGatewayError,setAiGatewayError] = useState('');
   const [aiGatewayNotice,setAiGatewayNotice] = useState('');
@@ -654,6 +657,7 @@ export default function App() {
     }while(cursor);
     setProviderConnections(connections);
     setOpenRouterConnectionId((current)=>connections.some((item)=>item.id===current&&item.provider==='openrouter')?current:(connections.find((item)=>item.provider==='openrouter')?.id||''));
+    setTogetherConnectionId((current)=>connections.some((item)=>item.id===current&&item.provider==='together')?current:(connections.find((item)=>item.provider==='together')?.id||''));
   }
   async function saveOpenRouterConnection(){
     if(!isOwner||demoMode||!openRouterApiKey.trim())return;
@@ -664,6 +668,34 @@ export default function App() {
       await reloadProviderConnections();
       setAiGatewayNotice(rtl?'تم حفظ اتصال OpenRouter وتشفير المفتاح داخل الخادم.':'OpenRouter connection saved; the key was encrypted by the Worker.');
     }catch(e:any){setAiGatewayError(e.message||'Could not save OpenRouter connection.');}
+    finally{setAiBusy(false);}
+  }
+  async function saveTogetherConnection(){
+    if(!isOwner||demoMode||!togetherApiKey.trim())return;
+    setAiBusy(true);setAiGatewayError('');setAiGatewayNotice('');
+    try{
+      await callAiGateway('/owner/provider-connections/save',{provider:'together',apiKey:togetherApiKey.trim()});
+      setTogetherApiKey('');
+      await reloadProviderConnections();
+      setAiGatewayNotice(rtl?'تم حفظ اتصال Together وتشفير المفتاح داخل الخادم.':'Together connection saved; the key was encrypted by the Worker.');
+    }catch(e:any){setAiGatewayError(e.message||'Could not save Together connection.');}
+    finally{setAiBusy(false);}
+  }
+  async function syncTogetherModelCatalog(){
+    if(!isOwner||demoMode||!togetherConnectionId)return;
+    setAiBusy(true);setAiGatewayError('');setAiGatewayNotice('');setTogetherCatalogSyncResult('');
+    try{
+      const result=await callAiGateway<{
+        status:string;provider:string;discovered:number;skippedAccountSpecific:number;
+        modelDefinitions:{created:number;updated:number;stale:number;unchanged:number};
+        connectionModelAccess:{created:number;updated:number;unchanged:number};error?:string
+      }>('/owner/provider-model-definitions/discover',{providerConnectionId:togetherConnectionId});
+      if(result.status!=='completed')throw new Error(result.error||'Together model discovery was partial. Retry from the beginning.');
+      const message=rtl
+        ? 'تمت مزامنة كتالوج Together: '+result.discovered+' نموذجاً، '+result.modelDefinitions.created+' جديداً، '+result.modelDefinitions.updated+' محدّثاً. تم تخطي '+result.skippedAccountSpecific+' نموذجاً خاصاً بالحساب.'
+        : 'Together catalog synced: '+result.discovered+' models, '+result.modelDefinitions.created+' created, '+result.modelDefinitions.updated+' updated; '+result.skippedAccountSpecific+' account-specific models skipped.';
+      setTogetherCatalogSyncResult(message);
+    }catch(e:any){setAiGatewayError(e.message||'Could not sync Together model catalog.');}
     finally{setAiBusy(false);}
   }
   async function syncOpenRouterPublicCatalog(){
@@ -1196,6 +1228,22 @@ export default function App() {
                    <small className="micro-note">{rtl?'يُستخدم المفتاح المحفوظ لاكتشاف الكتالوج فقط؛ لا تُرسل طلبات توليد ولا تُنشأ صلاحيات مجانية من الأسعار العامة.':'The saved key is used for model-list discovery only; no generation request is sent and public prices do not grant free entitlement.'}</small>
                  </div>
                  {catalogSyncResult&&<p className="micro-note" role="status">{catalogSyncResult}</p>}
+                 <div style={{borderTop:'1px solid var(--border)',marginTop:14,paddingTop:14}}>
+                   <b>{rtl?'اكتشاف نماذج Together AI':'Together AI model discovery'}</b>
+                   <form onSubmit={e=>{e.preventDefault();void saveTogetherConnection();}} style={{display:'flex',gap:8,flexWrap:'wrap',marginTop:10}}>
+                     <input type="password" autoComplete="new-password" value={togetherApiKey} onChange={e=>setTogetherApiKey(e.target.value)} minLength={8} maxLength={1024} placeholder={rtl?'الصقي مفتاح Together لحفظ اتصال مشفّر':'Paste Together API key to save an encrypted connection'} style={{flex:'1 1 220px',minWidth:0}} />
+                     <button className="secondary-button" type="submit" disabled={aiBusy||!togetherApiKey.trim()}>{rtl?'حفظ اتصال Together':'Save Together connection'}</button>
+                   </form>
+                   <div style={{display:'flex',gap:8,flexWrap:'wrap',marginTop:8}}>
+                     <select value={togetherConnectionId} onChange={e=>setTogetherConnectionId(e.target.value)} disabled={aiBusy} style={{flex:'1 1 220px',minWidth:0}}>
+                       <option value="">{rtl?'اختاري اتصال Together محفوظ':'Choose a saved Together connection'}</option>
+                       {providerConnections.filter(item=>item.provider==='together').map(item=><option key={item.id} value={item.id}>{item.id} · {item.connectionStatus}</option>)}
+                     </select>
+                     <button className="primary-button" disabled={aiBusy||aiGatewayStatus!=='online'||!togetherConnectionId} onClick={()=>void syncTogetherModelCatalog()}>{rtl?'مزامنة كتالوج Together':'Sync Together catalog'}</button>
+                   </div>
+                   <small className="micro-note">{rtl?'يستخدم الاتصال المحفوظ لاكتشاف قائمة النماذج فقط عبر واجهة GET /v1/models؛ لا تُرسل طلبات توليد ولا تُنشأ صلاحيات وصول أو مجانية من نتيجة الاكتشاف.':'Uses the encrypted connection for GET /v1/models catalog discovery only. No generation request is sent, and discovery does not create access or free-entitlement evidence.'}</small>
+                   {togetherCatalogSyncResult&&<p className="micro-note" role="status">{togetherCatalogSyncResult}</p>}
+                 </div>
                  <div className="admin-table" style={{marginTop:12}}>
                    {providerDirectory.map(item=><div className="admin-record" key={item.id}>
                      <div className="ai-model-copy"><b>{item.name}</b><small>{item.integrationState==='directory_only'?(rtl?'غير مدمج بعد':'Directory only — not integrated'):item.integrationState==='chat_and_provider_catalog'?(rtl?'محادثة واكتشاف كتالوج':'Chat + provider catalog discovery'):item.integrationState==='chat_and_public_catalog'?(rtl?'محادثة وكتالوج عام':'Chat + public catalog'): (rtl?'محادثة فقط':'Chat adapter only')} · {item.compatibility}</small><small>{item.offerSummary}</small></div>
