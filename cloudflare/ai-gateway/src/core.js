@@ -7,7 +7,7 @@ export const PROVIDERS = Object.freeze({
   groq: Object.freeze({ label: 'Groq', baseUrl: 'https://api.groq.com/openai/v1' }),
   deepseek: Object.freeze({ label: 'DeepSeek', baseUrl: 'https://api.deepseek.com/v1' }),
   openrouter: Object.freeze({ label: 'OpenRouter', baseUrl: 'https://openrouter.ai/api/v1' }),
-  together: Object.freeze({ label: 'Together AI', baseUrl: 'https://api.together.xyz/v1' }),
+  together: Object.freeze({ label: 'Together AI', baseUrl: 'https://api.together.ai/v1' }),
   mistral: Object.freeze({ label: 'Mistral AI', baseUrl: 'https://api.mistral.ai/v1' }),
   zai: Object.freeze({ label: 'Z.AI', baseUrl: 'https://api.z.ai/api/paas/v4' }),
   cloudflare: Object.freeze({ label: 'Cloudflare Workers AI', baseUrl: 'https://api.cloudflare.com/client/v4/accounts' })

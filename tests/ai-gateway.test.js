@@ -165,6 +165,11 @@ test('Cloudflare Worker enables redirect:error before its default compatibility 
   }
 });
 
+test('Together chat and connectivity probes use the officially documented API hostname', () => {
+  assert.equal(PROVIDERS.together.baseUrl, 'https://api.together.ai/v1');
+  assert.equal(PROVIDERS.together.baseUrl.includes('api.together.xyz'), false);
+});
+
 test('provider connection and principal secrets are declared and checked before deployment', () => {
   const config = JSON.parse(readFileSync(
     new URL('../cloudflare/ai-gateway/wrangler.jsonc', import.meta.url),
