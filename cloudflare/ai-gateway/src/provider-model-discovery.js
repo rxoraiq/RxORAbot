@@ -5,7 +5,8 @@ const PROVIDER_MODEL_ENDPOINTS = Object.freeze({
   openai: 'https://api.openai.com/v1/models',
   groq: 'https://api.groq.com/openai/v1/models',
   deepseek: 'https://api.deepseek.com/models',
-  mistral: 'https://api.mistral.ai/v1/models'
+  mistral: 'https://api.mistral.ai/v1/models',
+  together: 'https://api.together.ai/v1/models'
 });
 
 const MODEL_MODALITIES = new Set([
@@ -19,6 +20,19 @@ const MISTRAL_CAPABILITY_MAP = Object.freeze({
   vision: 'vision',
   embedding: 'embeddings',
   ocr: 'ocr'
+});
+
+const TOGETHER_MODEL_TYPES = new Set([
+  'chat', 'language', 'code', 'image', 'embedding', 'moderation', 'rerank'
+]);
+const TOGETHER_TYPE_CAPABILITIES = Object.freeze({
+  chat: ['textChat'],
+  language: [],
+  code: ['coding'],
+  image: [],
+  embedding: ['embeddings'],
+  moderation: [],
+  rerank: ['reranking']
 });
 
 function fail(code) {
@@ -165,7 +179,16 @@ function normalizeMistralStatus(model, now) {
     : 'deprecated';
 }
 
-function validateListPayload(payload) {
+function validateListPayload(provider, payload) {
+  if (provider === 'together') {
+    if (!Array.isArray(payload)) fail('provider_model_catalog_schema_invalid');
+    if (payload.length > MAX_PROVIDER_MODEL_RECORDS) {
+      fail('provider_model_catalog_limit_exceeded');
+    }
+    // Together documents a single array response; no continuation protocol is documented.
+    return payload;
+  }
+
   if (
     !isObject(payload) ||
     payload.object !== 'list' ||
@@ -301,12 +324,31 @@ function normalizeOne(provider, model, observedAt) {
     lifecycleStatusObserved = Object.hasOwn(model, 'shutdown_date');
   }
 
+  if (provider === 'together') {
+    // The official schema requires object='model', created and a documented type enum.
+    if (model.object !== 'model') fail('provider_model_entry_invalid');
+    if (!Number.isSafeInteger(model.created) || model.created < 0) {
+      fail('provider_model_created_invalid');
+    }
+    if (typeof model.type !== 'string' || !TOGETHER_MODEL_TYPES.has(model.type)) {
+      fail('provider_model_type_invalid');
+    }
+    if (model.organization !== undefined &&
+        (typeof model.organization !== 'string' || model.organization.length > 160 ||
+         /[\u0000-\u001f\u007f]/.test(model.organization))) {
+      fail('provider_model_organization_invalid');
+    }
+    contextLength = normalizeContextLength(model.context_length);
+    declaredCapabilities = [...TOGETHER_TYPE_CAPABILITIES[model.type]];
+    // Pricing is deliberately not normalized into billing evidence in this phase.
+  }
+
   return {
     provider,
     providerModelId,
-    displayName: normalizeDisplayName(model.name, providerModelId),
+    displayName: normalizeDisplayName(provider === 'together' ? model.display_name : model.name, providerModelId),
     discoverySource: 'provider_api',
-    catalogVersion: 'rxora-adapter-v1',
+    catalogVersion: provider === 'together' ? 'together-models-api-v1' : 'rxora-adapter-v1',
     contextLength,
     inputModalities,
     outputModalities,
@@ -431,7 +473,7 @@ export function normalizeProviderModelList(provider, payload, options = {}) {
   }
 
   const observedAt = normalizeNow(options.now);
-  const entries = validateListPayload(payload);
+  const entries = validateListPayload(provider, payload);
   const seen = new Set();
   const models = [];
   let skippedAccountSpecific = 0;
@@ -462,7 +504,7 @@ export function normalizeProviderModelList(provider, payload, options = {}) {
       nextCursor: null,
       complete: true
     },
-    accessObservation: {
+    accessObservation: provider === 'together' ? null : {
       scope: 'providerConnection',
       availability: 'available',
       accessSource: 'provider_api',

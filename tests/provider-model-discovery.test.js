@@ -20,7 +20,8 @@ test('provider model adapters use only fixed HTTPS endpoints and bearer authenti
     openai: 'https://api.openai.com/v1/models',
     groq: 'https://api.groq.com/openai/v1/models',
     deepseek: 'https://api.deepseek.com/models',
-    mistral: 'https://api.mistral.ai/v1/models'
+    mistral: 'https://api.mistral.ai/v1/models',
+    together: 'https://api.together.ai/v1/models'
   };
 
   for (const [provider, endpoint] of Object.entries(expected)) {
@@ -33,6 +34,44 @@ test('provider model adapters use only fixed HTTPS endpoints and bearer authenti
     assert.equal(request.redirect, 'error');
     assert.equal(request.cache, 'no-store');
   }
+});
+
+test('Together normalizes the documented array response as provider-global metadata only', () => {
+  const result = normalizeProviderModelList('together', [
+    {
+      id: 'Qwen/Qwen-Example', object: 'model', created: 1692896905, type: 'chat',
+      display_name: 'Qwen Example', organization: 'Qwen', context_length: 32768,
+      pricing: { input: 0.3, output: 0.3 }
+    },
+    {
+      id: 'vendor/Embedding-Example', object: 'model', created: 1692896906, type: 'embedding',
+      context_length: 8192, pricing: { input: 0, output: 0 }
+    }
+  ], { now: NOW });
+
+  assert.equal(result.models.length, 2);
+  assert.equal(result.models[0].displayName, 'Qwen Example');
+  assert.equal(result.models[0].contextLength, 32768);
+  assert.deepEqual(result.models[0].declaredCapabilities, ['textChat']);
+  assert.equal(result.models[1].displayName, 'vendor/Embedding-Example');
+  assert.deepEqual(result.models[1].declaredCapabilities, ['embeddings']);
+  assert.ok(result.models.every((model) => model.discoverySource === 'provider_api'));
+  assert.ok(result.models.every((model) => model.catalogVersion === 'together-models-api-v1'));
+  assert.ok(result.models.every((model) => model.publicPricingEvidence.length === 0));
+  assert.equal(result.accessObservation, null);
+  assert.deepEqual(result.pagination, { mode: 'none', nextCursor: null, complete: true });
+});
+
+test('Together rejects unsupported response shapes, model types, malformed required fields and duplicate IDs', () => {
+  assert.throws(() => normalizeProviderModelList('together', { object: 'list', data: [] }), /provider_model_catalog_schema_invalid/);
+  assert.throws(() => normalizeProviderModelList('together', [{ id: 'missing-object', created: 1, type: 'chat' }]), /provider_model_entry_invalid/);
+  assert.throws(() => normalizeProviderModelList('together', [{ id: 'x', object: 'model', created: 1, type: 'unknown' }]), /provider_model_type_invalid/);
+  assert.throws(() => normalizeProviderModelList('together', [{ id: 'x', object: 'model', created: -1, type: 'chat' }]), /provider_model_created_invalid/);
+  assert.throws(() => normalizeProviderModelList('together', [{ id: 'x', object: 'model', created: 1, type: 'chat', organization: 42 }]), /provider_model_organization_invalid/);
+  assert.throws(() => normalizeProviderModelList('together', [
+    { id: 'duplicate', object: 'model', created: 1, type: 'chat' },
+    { id: 'duplicate', object: 'model', created: 2, type: 'chat' }
+  ]), /provider_model_duplicate_identity/);
 });
 
 test('provider requests reject unsupported providers and unsafe API keys', () => {
@@ -298,6 +337,26 @@ test('provider response reader rejects malformed JSON', async () => {
     readProviderModelListResponse(response),
     /provider_model_response_invalid_json/
   );
+});
+
+test('Together fetch uses the exact official model endpoint and does not infer account-level access', async () => {
+  let capturedRequest;
+  const result = await fetchProviderModelCatalog('together', 'test-together-key-123', {
+    now: NOW,
+    fetchImpl: async (request) => {
+      capturedRequest = request;
+      return new Response(JSON.stringify([
+        { id: 'Qwen/Qwen-Example', object: 'model', created: 1692896905, type: 'chat', display_name: 'Qwen Example' }
+      ]), { status: 200, headers: { 'Content-Type': 'application/json' } });
+    }
+  });
+  assert.equal(capturedRequest.url, 'https://api.together.ai/v1/models');
+  assert.equal(capturedRequest.method, 'GET');
+  assert.equal(capturedRequest.headers.get('Authorization'), 'Bearer test-together-key-123');
+  assert.equal(capturedRequest.redirect, 'error');
+  assert.equal(capturedRequest.cache, 'no-store');
+  assert.equal(result.models[0].providerModelId, 'Qwen/Qwen-Example');
+  assert.equal(result.accessObservation, null);
 });
 
 test('fetch adapter uses fixed endpoint and never exposes provider credentials in errors', async () => {

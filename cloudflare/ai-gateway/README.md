@@ -27,6 +27,13 @@ The Cloudflare Worker provides owner-only model administration and an authentica
 - Free classification is per provider account and quota. Presets set the initial owner-selected tier only; re-check provider plan, pricing, and limits before activation. OpenRouter's free tier and Cloudflare's daily Neurons allocation have strict usage caps.
 - Direct Gemini API is not included. Google's Gemini API terms require Paid Services for API clients made available in the EEA and prohibit using Gemini API in clinical practice or to provide medical advice; protective measures must not be bypassed. Gemma 4 is a separate open model available through OpenRouter and Cloudflare Workers AI. Hugging Face Inference Providers currently give Free users no monthly credits, while Cerebras Developer access starts with a one-time $5 promotional credit requiring a payment method and is designated for development/evaluation rather than production; neither is classified as a permanent free production provider here.
 
+## Provider model discovery
+
+- Together AI discovery uses its documented fixed `GET https://api.together.ai/v1/models` endpoint through the encrypted Together ProviderConnection. Its documented response is a top-level JSON array listing Together's open-source models. This is provider-global catalogue metadata, not proof that the selected connection can invoke every listed model; it therefore creates no `ConnectionModelAccess` records.
+- Together model IDs, display names, declared model type and context length are normalized. The documented `pricing` object is not imported as billing evidence in this phase; no price-shaped field creates a free entitlement, plan or quota.
+- Together catalogue discovery is separate from the chat-completion base URL. This phase does not change `PROVIDERS.together.baseUrl`, chat routing or inference behavior.
+- Cloudflare account-scoped discovery and Z.AI dynamic model discovery remain deferred pending their separate account-context and documented-endpoint designs.
+
 ## Model billing and user access
 
 - Every newly added model has two separate owner-selected tiers. Provider billing is either Free quota verified for that provider key/project or Paid/unknown; the latter remains blocked until the owner enables paid-provider use.
