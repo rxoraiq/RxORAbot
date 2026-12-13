@@ -1,9 +1,9 @@
 name: RxORA checks
 on:
   push:
-    branches: [main]
+    branches: [main, phase-3.13.10-b6.2-provider-directory-openrouter-catalog-20261213]
   pull_request:
-    branches: [main]
+    branches: [main, phase-3.13.10-b6.2-provider-directory-openrouter-catalog-20261213]
 jobs:
   build:
     runs-on: ubuntu-latest
