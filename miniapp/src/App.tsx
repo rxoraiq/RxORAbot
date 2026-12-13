@@ -34,6 +34,13 @@ type Profile = {
 type Billing = { plans: Plan[]; subscription: Profile['subscription']; isOwner: boolean; pricesPending: boolean };
 type AdminOverview = Record<string, number>;
 type AIProviderId = 'openai' | 'groq' | 'deepseek' | 'openrouter' | 'together' | 'mistral' | 'zai' | 'cloudflare';
+type ProviderDirectoryEntry = {
+  id: string; name: string; category: string; offerSummary: string; compatibility: string;
+  providerKey: AIProviderId | null; integrationState: 'chat_and_provider_catalog' | 'chat_and_public_catalog' | 'chat_only' | 'directory_only';
+  freeEntitlementVerified: false; sourceId: string; sourceUrl: string; sourceSnapshot: string;
+};
+type ProviderDirectorySource = { id: string; name: string; url: string; repository: string; license: string; role: string; snapshot: string };
+type ProviderConnectionSummary = { id: string; provider: AIProviderId; connectionStatus: string; hasCredential: boolean };
 type AIModelSummary = {
   id: string; provider: AIProviderId; providerLabel: string; label: string; modelId: string; costTier: 'free' | 'paid'; allowedByPolicy: boolean;
   active: boolean; isDefault: boolean; keyConfigured: boolean; cooldownUntil?: string | null; providerCooldownUntil?: string | null;
@@ -279,6 +286,13 @@ export default function App() {
   const [notice,setNotice] = useState('');
   const [ownerTab,setOwnerTab] = useState<'operations'|'plans'|'payments'|'codes'|'emoji'|'ai'>('operations');
   const [aiModels,setAiModels] = useState<AIModelSummary[]>([]);
+  const [providerConnections,setProviderConnections] = useState<ProviderConnectionSummary[]>([]);
+  const [openRouterApiKey,setOpenRouterApiKey] = useState('');
+  const [openRouterConnectionId,setOpenRouterConnectionId] = useState('');
+  const [providerDirectory,setProviderDirectory] = useState<ProviderDirectoryEntry[]>([]);
+  const [providerDirectorySources,setProviderDirectorySources] = useState<ProviderDirectorySource[]>([]);
+  const [providerDirectorySearch,setProviderDirectorySearch] = useState('');
+  const [catalogSyncResult,setCatalogSyncResult] = useState('');
   const [aiGatewayStatus,setAiGatewayStatus] = useState<'unknown'|'online'|'offline'>('unknown');
   const [aiGatewayError,setAiGatewayError] = useState('');
   const [aiGatewayNotice,setAiGatewayNotice] = useState('');
@@ -622,6 +636,49 @@ export default function App() {
     setAllowPaidFallbacks(result.allowPaidFallbacks===true);
     setAllowPremiumModels(result.allowPremiumModels===true);
   }
+  async function refreshProviderDirectory(query=providerDirectorySearch){
+    const result=await callAiGateway<{providers:ProviderDirectoryEntry[];sources:ProviderDirectorySource[]}>('/owner/provider-directory/list',{query});
+    setProviderDirectory(Array.isArray(result.providers)?result.providers:[]);
+    setProviderDirectorySources(Array.isArray(result.sources)?result.sources:[]);
+  }
+  async function reloadProviderConnections(){
+    const connections:ProviderConnectionSummary[]=[];
+    let cursor:string|null=null;
+    let pages=0;
+    do{
+      const page=await callAiGateway<{connections:ProviderConnectionSummary[];nextCursor:string|null}>('/owner/provider-connections/list',{limit:100,cursor});
+      if(Array.isArray(page.connections))connections.push(...page.connections);
+      cursor=page.nextCursor||null;
+      pages+=1;
+      if(cursor&&pages>=50)throw new Error('provider_connection_page_limit_reached');
+    }while(cursor);
+    setProviderConnections(connections);
+    setOpenRouterConnectionId((current)=>connections.some((item)=>item.id===current&&item.provider==='openrouter')?current:(connections.find((item)=>item.provider==='openrouter')?.id||''));
+  }
+  async function saveOpenRouterConnection(){
+    if(!isOwner||demoMode||!openRouterApiKey.trim())return;
+    setAiBusy(true);setAiGatewayError('');setAiGatewayNotice('');
+    try{
+      await callAiGateway('/owner/provider-connections/save',{provider:'openrouter',apiKey:openRouterApiKey.trim()});
+      setOpenRouterApiKey('');
+      await reloadProviderConnections();
+      setAiGatewayNotice(rtl?'تم حفظ اتصال OpenRouter وتشفير المفتاح داخل الخادم.':'OpenRouter connection saved; the key was encrypted by the Worker.');
+    }catch(e:any){setAiGatewayError(e.message||'Could not save OpenRouter connection.');}
+    finally{setAiBusy(false);}
+  }
+  async function syncOpenRouterPublicCatalog(){
+    if(!isOwner||demoMode||!openRouterConnectionId)return;
+    setAiBusy(true);setAiGatewayError('');setAiGatewayNotice('');setCatalogSyncResult('');
+    try{
+      const result=await callAiGateway<{status:string;observed:number;pricingObserved:number;zeroPriceObservations:number;created:number;updated:number;unchanged:number;stale:number;error?:string}>('/owner/provider-model-definitions/sync-openrouter-catalog',{providerConnectionId:openRouterConnectionId});
+      if(result.status!=='completed')throw new Error(result.error||'OpenRouter catalog sync was partial. Retry from the beginning.');
+      const message=rtl
+        ? 'تمت مزامنة كتالوج OpenRouter العام: '+result.observed+' نموذجاً، '+result.created+' جديداً، '+result.updated+' محدّثاً. السعر الصفري لا يثبت مجانية حصة الحساب.'
+        : 'Public catalog synced: '+result.observed+' models, '+result.created+' created, '+result.updated+' updated. Zero-price observations do not prove free account entitlement.';
+      setCatalogSyncResult(message);
+    }catch(e:any){setAiGatewayError(e.message||'Could not sync OpenRouter public catalog.');}
+    finally{setAiBusy(false);}
+  }
   async function updateAiModelTiers(id:string, change:{billingTier?:'free'|'paid';accessTier?:'free'|'premium'}){
     if(!isOwner||demoMode)return;
     if(change.billingTier==='free'&&!window.confirm(rtl?'تأكدي أن حصة مفتاح المزوّد مجانية فعلاً لهذا النموذج. هل تحفظين التصنيف؟':'Confirm that this provider key/project has a genuinely free quota for this model. Save this classification?'))return;
@@ -689,6 +746,7 @@ export default function App() {
       if(health.status!=='ok')throw new Error('AI Gateway health check failed.');
       setAiGatewayStatus('online');
       await reloadAiModelList();
+      await Promise.all([refreshProviderDirectory('').catch((error:any)=>setAiGatewayError(error.message||'Provider directory is unavailable.')),reloadProviderConnections().catch((error:any)=>setAiGatewayError(error.message||'Provider connections are unavailable.'))]);
     }catch(e:any){setAiGatewayStatus('offline');setAiGatewayError(e.message||'AI Gateway is unavailable.');}
     finally{setAiBusy(false);}
   }
@@ -1117,7 +1175,37 @@ export default function App() {
             {ownerTab==='codes'&&<div className="code-admin glass"><h3>{t.issueCode}</h3><label>{t.targetId}<input value={targetId} onChange={e=>setTargetId(e.target.value)} inputMode="numeric" placeholder="Telegram user ID"/></label><div className="admin-dropdown-field"><span>{t.issuePlan}</span><InlineDropdown ariaLabel={t.issuePlan} value={issuePlanSlug} options={(adminRecords?.plans||plans).map(plan=>({value:plan.slug,label:`${planName(plan,lang)} (${plan.durationValue||'—'} ${plan.durationUnit})`}))} onChange={setIssuePlanSlug}/></div><div className="admin-dropdown-field"><span>{t.codePurpose}</span><InlineDropdown ariaLabel={t.codePurpose} value={purpose} options={[{value:'complimentary',label:rtl?'مجاني':'Complimentary'},{value:'beta_access',label:rtl?'وصول تجريبي':'Beta access'},{value:'goodwill',label:rtl?'مجاملة':'Goodwill'},{value:'service_recovery',label:rtl?'معالجة مشكلة خدمة':'Service recovery'},{value:'internal_test',label:rtl?'اختبار داخلي':'Internal test'}]} onChange={setPurpose}/></div><label>{t.validity}<input type="number" min="1" max="8760" value={validHours} onChange={e=>setValidHours(e.target.value)}/></label><button className="primary-button" disabled={!targetId||working} onClick={issueCode}>{t.issue}</button>{issuedCode&&<div className="issued-code"><b>{issuedCode}</b><button onClick={()=>navigator.clipboard?.writeText(issuedCode)}><Copy size={15}/>{t.copyCode}</button><small>{t.codeGenerated}</small></div>}<p className="micro-note">{t.supportCode}</p><div className="admin-table">{(adminRecords?.activationCodes||[]).map(code=><div className="admin-record glass" key={code.id}><div><b>#{code.id} · {code.planSlug} · {code.status}</b><small>Telegram {code.boundTelegramId} · {code.purpose} · expires {formatDate(code.expiresAt,lang,profile?.timezone)}</small></div>{code.status==='issued'&&<button className="danger-small" disabled={working} onClick={()=>void revokeCode(code.id)}>Revoke</button>}</div>)}</div></div>}
             {ownerTab==='emoji'&&<div className="emoji-admin"><p>{t.emojiInbox}</p><p className="micro-note">{t.emojiLimit}</p>{emojiAssets.map(item=><div className="admin-record glass" key={item.id}><div><b>{item.fallbackEmoji} · {item.label}</b><small>{item.customEmojiId}</small></div><button className="secondary-button" onClick={()=>void toggleEmoji(item)}>{item.active?'Disable':'Enable'}</button></div>)}</div>}
             {ownerTab==='ai'&&<div className="ai-admin">
-              <div className="admin-record glass ai-gateway-status">
+               <div className="admin-record glass" style={{display:'block'}}>
+                 <div className="ai-model-copy"><b>{rtl?'دليل مزوّدي الذكاء الاصطناعي':'AI provider directory'} · {providerDirectory.length}</b><small>{rtl?'قائمة واسعة لمزوّدين وخدمات مرشّحة. العناصر غير المدمجة معلوماتية فقط ولا يمكن استخدامها أو إدخال مفاتيحها بعد.':'A broad research directory. Directory-only entries are informational and cannot accept keys or be used for chat until an adapter is separately implemented.'}</small><small>{rtl?'بيانات العروض المجانية من مصدر مجتمعي بتاريخ نوفمبر 2026 عند توفرها؛ لا تثبت خطة حسابك أو استحقاقك.':'Free-offer notes, where present, come from a November 2026 community snapshot; they do not prove your account plan or entitlement.'}</small></div>
+                 <div style={{display:'flex',gap:8,flexWrap:'wrap',marginTop:12}}>
+                   <input aria-label={rtl?'البحث عن مزوّد':'Search providers'} value={providerDirectorySearch} onChange={e=>{const value=e.target.value;setProviderDirectorySearch(value);void refreshProviderDirectory(value).catch((error:any)=>setAiGatewayError(error.message||'Directory search failed.'));}} placeholder={rtl?'ابحثي عن مزوّد أو خدمة':'Search provider or service'} style={{flex:'1 1 180px',minWidth:0}} />
+                   <button className="secondary-button" disabled={aiBusy} onClick={()=>void refreshProviderDirectory()}>{rtl?'تحديث الدليل':'Refresh directory'}</button>
+                 </div>
+                 <div style={{display:'grid',gap:8,marginTop:10}}>
+                   <form onSubmit={e=>{e.preventDefault();void saveOpenRouterConnection();}} style={{display:'flex',gap:8,flexWrap:'wrap'}}>
+                     <input type="password" autoComplete="new-password" value={openRouterApiKey} onChange={e=>setOpenRouterApiKey(e.target.value)} minLength={8} maxLength={1024} placeholder={rtl?'الصقي مفتاح OpenRouter لحفظ اتصال مشفّر':'Paste OpenRouter API key to save an encrypted connection'} style={{flex:'1 1 220px',minWidth:0}} />
+                     <button className="secondary-button" type="submit" disabled={aiBusy||!openRouterApiKey.trim()}>{rtl?'حفظ اتصال OpenRouter':'Save OpenRouter connection'}</button>
+                   </form>
+                   <div style={{display:'flex',gap:8,flexWrap:'wrap'}}>
+                     <select value={openRouterConnectionId} onChange={e=>setOpenRouterConnectionId(e.target.value)} disabled={aiBusy} style={{flex:'1 1 220px',minWidth:0}}>
+                       <option value="">{rtl?'اختاري اتصال OpenRouter محفوظ':'Choose a saved OpenRouter connection'}</option>
+                       {providerConnections.filter(item=>item.provider==='openrouter').map(item=><option key={item.id} value={item.id}>{item.id} · {item.connectionStatus}</option>)}
+                     </select>
+                     <button className="primary-button" disabled={aiBusy||aiGatewayStatus!=='online'||!openRouterConnectionId} onClick={()=>void syncOpenRouterPublicCatalog()}>{rtl?'مزامنة كتالوج OpenRouter':'Sync OpenRouter catalog'}</button>
+                   </div>
+                   <small className="micro-note">{rtl?'يُستخدم المفتاح المحفوظ لاكتشاف الكتالوج فقط؛ لا تُرسل طلبات توليد ولا تُنشأ صلاحيات مجانية من الأسعار العامة.':'The saved key is used for model-list discovery only; no generation request is sent and public prices do not grant free entitlement.'}</small>
+                 </div>
+                 {catalogSyncResult&&<p className="micro-note" role="status">{catalogSyncResult}</p>}
+                 <div className="admin-table" style={{marginTop:12}}>
+                   {providerDirectory.map(item=><div className="admin-record" key={item.id}>
+                     <div className="ai-model-copy"><b>{item.name}</b><small>{item.integrationState==='directory_only'?(rtl?'غير مدمج بعد':'Directory only — not integrated'):item.integrationState==='chat_and_provider_catalog'?(rtl?'محادثة واكتشاف كتالوج':'Chat + provider catalog discovery'):item.integrationState==='chat_and_public_catalog'?(rtl?'محادثة وكتالوج عام':'Chat + public catalog'): (rtl?'محادثة فقط':'Chat adapter only')} · {item.compatibility}</small><small>{item.offerSummary}</small></div>
+                     <a href={item.sourceUrl} target="_blank" rel="noreferrer" className="support-link"><ExternalLink size={14}/>{rtl?'المصدر':'Source'}</a>
+                   </div>)}
+                   {providerDirectory.length===0&&<div className="empty-state"><b>{rtl?'لا توجد نتائج':'No providers match this search'}</b></div>}
+                 </div>
+                 <div className="admin-table" style={{marginTop:12}}>{providerDirectorySources.map(source=><div className="admin-record" key={source.id}><div className="ai-model-copy"><b>{source.name} · {source.license}</b><small>{source.role}</small><small>{source.snapshot}</small></div><a href={source.url} target="_blank" rel="noreferrer" className="support-link"><ExternalLink size={14}/>{rtl?'فتح المصدر':'Open source'}</a></div>)}</div>
+               </div>
+               <div className="admin-record glass ai-gateway-status">
                 <div><b>{rtl?'بوابة الذكاء الاصطناعي':'AI Gateway'} · {aiGatewayStatus==='online'?(rtl?'متصل':'Online'):aiGatewayStatus==='offline'?(rtl?'غير متصل':'Unavailable'):(rtl?'لم يُفحص':'Not checked')}</b><small>{rtl?'المحادثة التعليمية العامة مفعّلة مع حماية الخصوصية وحدود الاستخدام.':'General educational chat is enabled with privacy warnings and usage limits.'}</small></div>
                 <button className="secondary-button" disabled={aiBusy} onClick={()=>void refreshAiModels()}>{rtl?'فحص':'Check'}</button>
               </div>

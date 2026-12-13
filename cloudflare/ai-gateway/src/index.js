@@ -31,6 +31,8 @@ import {
 } from './provider-identity.js';
 
 import { fetchProviderModelCatalog } from './provider-model-discovery.js';
+import { listProviderDirectory } from './provider-directory.js';
+import { fetchOpenRouterPublicModelCatalog } from './openrouter-public-catalog.js';
 
 const MAX_BODY_BYTES = 24 * 1024;
 const MAX_PROVIDER_RESPONSE_BYTES = 96 * 1024;
@@ -985,6 +987,13 @@ async function handleOwnerProviderPrincipalRoute(path, body, env) {
   return jsonResponse(404, { error: 'route_not_found' });
 }
 
+async function handleOwnerProviderDirectoryRoute(path, body) {
+  if (path !== '/owner/provider-directory/list') return jsonResponse(404, { error: 'route_not_found' });
+  assertProviderConnectionBody(body, ['query']);
+  const result = listProviderDirectory({ query: body.query ?? '' });
+  return jsonResponse(200, result);
+}
+
 function publicProviderModelDefinition(record) {
   return {
     id: record.id,
@@ -1004,12 +1013,66 @@ function publicProviderModelDefinition(record) {
 
 function safeProviderModelDiscoveryError(error) {
   const message = String(error?.message || '');
-  return /^(?:registry|provider_model|provider_connection|vault|encrypted_key)_[a-z0-9_]+$/.test(message)
+  return /^(?:registry|provider_model|openrouter_catalog|provider_directory|provider_connection|vault|encrypted_key)_[a-z0-9_]+$/.test(message)
     ? message
     : 'provider_model_discovery_failed';
 }
 
 async function handleOwnerProviderModelDefinitionRoute(path, body, env) {
+  if (path === '/owner/provider-model-definitions/sync-openrouter-catalog') {
+    assertProviderConnectionBody(body, ['providerConnectionId']);
+    if (typeof body.providerConnectionId !== 'string' || !PROVIDER_CONNECTION_ID.test(body.providerConnectionId)) {
+      throw new Error('provider_connection_id_invalid');
+    }
+    const connection = await readProviderConnection(env, body.providerConnectionId);
+    if (!connection) return jsonResponse(404, { error: 'provider_connection_not_found' });
+    if (connection.provider !== 'openrouter') throw new Error('provider_connection_provider_mismatch');
+    if (!env.VAULT_ENCRYPTION_KEY || !connection.encryptedCredential) throw new Error('encrypted_key_format_invalid');
+    const apiKey = await decryptApiKey(connection.encryptedCredential, env.VAULT_ENCRYPTION_KEY);
+    const deadline = Date.now() + PROVIDER_MODEL_DISCOVERY_RUN_BUDGET_MS;
+    const counts = { observed: 0, pricingObserved: 0, zeroPriceObservations: 0, created: 0, updated: 0, stale: 0, unchanged: 0 };
+    let persisted = 0;
+    const partial = (reason) => jsonResponse(207, {
+      status: 'partial', provider: 'openrouter', providerConnectionId: connection.id, ...counts, reason,
+      retryable: true, resumeFromStart: true, nextCursor: null
+    });
+    try {
+      const remaining = deadline - Date.now();
+      if (remaining <= 0) return partial('openrouter_catalog_run_budget_exhausted');
+      const signal = typeof AbortSignal !== 'undefined' && typeof AbortSignal.timeout === 'function'
+        ? AbortSignal.timeout(Math.max(1, Math.min(PROVIDER_MODEL_DISCOVERY_RUN_BUDGET_MS, remaining)))
+        : undefined;
+      const catalog = await fetchOpenRouterPublicModelCatalog({ apiKey, signal });
+      if (!catalog || !Array.isArray(catalog.models) || catalog.models.length > 5000 || catalog.pagination?.complete !== true) {
+        throw new Error('openrouter_catalog_schema_invalid');
+      }
+      counts.observed = catalog.models.length;
+      counts.pricingObserved = catalog.pricingObserved;
+      counts.zeroPriceObservations = catalog.zeroPriceObservations;
+      for (let offset = 0; offset < catalog.models.length; offset += 200) {
+        if (Date.now() >= deadline) return partial('openrouter_catalog_run_budget_exhausted');
+        const models = catalog.models.slice(offset, offset + 200);
+        const saved = await providerModelDefinitionBatchRegistryRequest(env, { provider: 'openrouter', models });
+        if (!Array.isArray(saved.records) || saved.records.length !== models.length) {
+          throw new Error('openrouter_catalog_storage_response_invalid');
+        }
+        counts.created += Number(saved.created || 0);
+        counts.updated += Number(saved.updated || 0);
+        counts.stale += Number(saved.stale || 0);
+        counts.unchanged += Number(saved.unchanged || 0);
+        persisted += models.length;
+      }
+      return jsonResponse(200, { status: 'completed', provider: 'openrouter', providerConnectionId: connection.id, ...counts, paginationComplete: true, nextCursor: null });
+    } catch (error) {
+      const code = safeProviderModelDiscoveryError(error);
+      const hasPersisted = persisted > 0;
+      return jsonResponse(hasPersisted ? 207 : 502, {
+        status: hasPersisted ? 'partial' : 'failed', provider: 'openrouter', providerConnectionId: connection.id, ...counts,
+        error: code, retryable: hasPersisted, resumeFromStart: hasPersisted, nextCursor: null
+      });
+    }
+  }
+
   if (path === '/owner/provider-model-definitions/list') {
     assertProviderConnectionBody(body, ['limit', 'cursor', 'provider']);
     const limit = body.limit === undefined ? 50 : body.limit;
@@ -1163,6 +1226,7 @@ async function handleOwnerProviderModelDefinitionRoute(path, body, env) {
 async function handleOwnerRoute(path, request, env) {
   await authorizeOwner(request, env);
   const body = await readJsonBody(request);
+  if (path === '/owner/provider-directory/list') return handleOwnerProviderDirectoryRoute(path, body);
   if (path.startsWith('/owner/provider-model-definitions/')) return handleOwnerProviderModelDefinitionRoute(path, body, env);
   if (path.startsWith('/owner/provider-principals/')) return handleOwnerProviderPrincipalRoute(path, body, env);
   if (path.startsWith('/owner/provider-connections/')) return handleOwnerProviderConnectionRoute(path, body, env);
