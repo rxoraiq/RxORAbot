@@ -4,3 +4,6 @@
 TELEGRAM_BOT_ID=
 OWNER_TELEGRAM_IDS=
 VAULT_ENCRYPTION_KEY=
+# Generate a separate 32-byte HMAC key locally; never reuse VAULT_ENCRYPTION_KEY.
+# Example shape only (replace the placeholder with your locally generated base64 key):
+# PROVIDER_FINGERPRINT_KEYRING={"activeKeyVersion":"v1","keys":{"v1":"BASE64_ENCODED_32_BYTE_KEY"}}
