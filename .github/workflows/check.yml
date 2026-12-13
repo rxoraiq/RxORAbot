@@ -1,9 +1,9 @@
 name: RxORA checks
 on:
   push:
-    branches: [main]
+    branches: [main, phase-3.13.9-b6.1-provider-model-discovery-20261212]
   pull_request:
-    branches: [main]
+    branches: [main, phase-3.13.9-b6.1-provider-model-discovery-20261212]
 jobs:
   build:
     runs-on: ubuntu-latest
