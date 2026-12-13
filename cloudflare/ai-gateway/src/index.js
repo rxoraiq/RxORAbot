@@ -30,10 +30,13 @@ import {
   linkProviderPrincipal
 } from './provider-identity.js';
 
+import { fetchProviderModelCatalog } from './provider-model-discovery.js';
+
 const MAX_BODY_BYTES = 24 * 1024;
 const MAX_PROVIDER_RESPONSE_BYTES = 96 * 1024;
 const TEST_TIMEOUT_MS = 20_000;
 const CHAT_TIMEOUT_MS = 25_000;
+const PROVIDER_MODEL_DISCOVERY_RUN_BUDGET_MS = 30_000;
 const MAX_CHAT_ATTEMPTS = 3;
 const CHAT_USER_DAILY_LIMIT = 5;
 const CHAT_GATEWAY_DAILY_LIMIT = 40;
@@ -740,6 +743,59 @@ async function providerConnectionRegistryRequest(env, path, body) {
   return payload;
 }
 
+async function providerModelDefinitionBatchRegistryRequest(env, body) {
+  const serializedBody = JSON.stringify(body);
+  if (encoder.encode(serializedBody).byteLength > MAX_REGISTRY_INTERNAL_BODY_BYTES) {
+    throw new Error('registry_internal_body_too_large');
+  }
+
+  const stub = getRegistryStub(env);
+  const response = await stub.fetch(
+    'https://registry.internal/registry/v1/provider-model-definitions/upsert-batch',
+    {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: serializedBody
+    }
+  );
+
+  const payload = await readJsonLimited(response, 128 * 1024).catch(() => ({}));
+  if (!response.ok) {
+    throw new Error(
+      typeof payload.error === 'string'
+        ? payload.error
+        : 'provider_model_definition_storage_unavailable'
+    );
+  }
+  return payload;
+}
+
+async function connectionModelAccessDiscoveryBatchRegistryRequest(env, body) {
+  const serializedBody = JSON.stringify(body);
+  if (encoder.encode(serializedBody).byteLength > MAX_REGISTRY_INTERNAL_BODY_BYTES) {
+    throw new Error('registry_internal_body_too_large');
+  }
+
+  const stub = getRegistryStub(env);
+  const response = await stub.fetch(
+    'https://registry.internal/registry/v1/connection-model-access/discovery-upsert-batch',
+    {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: serializedBody
+    }
+  );
+  const payload = await readJsonLimited(response, 16 * 1024).catch(() => ({}));
+  if (!response.ok) {
+    throw new Error(
+      typeof payload.error === 'string'
+        ? payload.error
+        : 'registry_model_access_storage_unavailable'
+    );
+  }
+  return payload;
+}
+
 async function readProviderConnection(env, id) {
   const payload = await providerConnectionRegistryRequest(env, '/registry/v1/record/get', {
     type: 'providerConnection', identity: { id }
@@ -929,9 +985,185 @@ async function handleOwnerProviderPrincipalRoute(path, body, env) {
   return jsonResponse(404, { error: 'route_not_found' });
 }
 
+function publicProviderModelDefinition(record) {
+  return {
+    id: record.id,
+    provider: record.provider,
+    providerModelId: record.providerModelId,
+    displayName: record.displayName,
+    catalogVersion: record.catalogVersion,
+    contextLength: record.contextLength,
+    inputModalities: [...record.inputModalities],
+    outputModalities: [...record.outputModalities],
+    declaredCapabilities: [...record.declaredCapabilities],
+    modelLifecycleStatus: record.modelLifecycleStatus,
+    firstDiscoveredAt: record.firstDiscoveredAt,
+    lastDiscoveredAt: record.lastDiscoveredAt
+  };
+}
+
+function safeProviderModelDiscoveryError(error) {
+  const message = String(error?.message || '');
+  return /^(?:registry|provider_model|provider_connection|vault|encrypted_key)_[a-z0-9_]+$/.test(message)
+    ? message
+    : 'provider_model_discovery_failed';
+}
+
+async function handleOwnerProviderModelDefinitionRoute(path, body, env) {
+  if (path === '/owner/provider-model-definitions/list') {
+    assertProviderConnectionBody(body, ['limit', 'cursor', 'provider']);
+    const limit = body.limit === undefined ? 50 : body.limit;
+    if (!Number.isSafeInteger(limit) || limit < 1 || limit > 100) {
+      throw new Error('provider_model_definition_page_limit_invalid');
+    }
+    if (body.provider !== undefined &&
+        (typeof body.provider !== 'string' || !Object.hasOwn(PROVIDERS, body.provider))) {
+      throw new Error('provider_not_supported');
+    }
+    if (body.cursor !== undefined && body.cursor !== null &&
+        (typeof body.cursor !== 'string' ||
+         !body.cursor.startsWith('providerModelDefinition:v1:') || body.cursor.length > 400)) {
+      throw new Error('provider_model_definition_cursor_invalid');
+    }
+
+    const page = await providerConnectionRegistryRequest(env, '/registry/v1/records/list', {
+      type: 'providerModelDefinition', limit, cursor: body.cursor ?? null
+    });
+    const records = body.provider
+      ? page.records.filter((record) => record.provider === body.provider)
+      : page.records;
+    return jsonResponse(200, {
+      models: records.map(publicProviderModelDefinition),
+      nextCursor: page.nextCursor
+    });
+  }
+
+  if (path === '/owner/provider-model-definitions/discover') {
+    assertProviderConnectionBody(body, ['providerConnectionId']);
+    if (typeof body.providerConnectionId !== 'string' ||
+        !PROVIDER_CONNECTION_ID.test(body.providerConnectionId)) {
+      throw new Error('provider_connection_id_invalid');
+    }
+
+    const connection = await readProviderConnection(env, body.providerConnectionId);
+    if (!connection) return jsonResponse(404, { error: 'provider_connection_not_found' });
+
+    const deadline = Date.now() + PROVIDER_MODEL_DISCOVERY_RUN_BUDGET_MS;
+    const counts = {
+      discovered: 0,
+      skippedAccountSpecific: 0,
+      modelDefinitions: { created: 0, updated: 0, stale: 0, unchanged: 0 },
+      connectionModelAccess: { created: 0, updated: 0, unchanged: 0 }
+    };
+    let persistedModelDefinitions = 0;
+
+    const partial = (reason) => jsonResponse(207, {
+      status: 'partial',
+      provider: connection.provider,
+      providerConnectionId: connection.id,
+      ...counts,
+      reason,
+      retryable: true,
+      resumeFromStart: true,
+      nextCursor: null
+    });
+
+    try {
+      if (!env.VAULT_ENCRYPTION_KEY) throw new Error('vault_encryption_key_not_configured');
+      if (!connection.encryptedCredential) throw new Error('encrypted_key_format_invalid');
+      const apiKey = await decryptApiKey(connection.encryptedCredential, env.VAULT_ENCRYPTION_KEY);
+      const remainingBeforeFetch = deadline - Date.now();
+      if (remainingBeforeFetch <= 0) return partial('discovery_run_budget_exhausted');
+
+      const requestTimeoutMs = Math.max(1, Math.min(20_000, remainingBeforeFetch));
+      const signal = typeof AbortSignal !== 'undefined' &&
+          typeof AbortSignal.timeout === 'function'
+        ? AbortSignal.timeout(requestTimeoutMs)
+        : undefined;
+      const discovery = await fetchProviderModelCatalog(connection.provider, apiKey, { signal });
+
+      if (!discovery || !Array.isArray(discovery.models) ||
+          discovery.models.length > 5000 || discovery.pagination?.complete !== true) {
+        throw new Error('provider_model_catalog_schema_invalid');
+      }
+
+      counts.discovered = discovery.models.length;
+      counts.skippedAccountSpecific = discovery.skippedAccountSpecific;
+
+      const modelRecords = [];
+      for (let offset = 0; offset < discovery.models.length; offset += 200) {
+        if (Date.now() >= deadline) return partial('discovery_run_budget_exhausted');
+        const models = discovery.models.slice(offset, offset + 200);
+        const saved = await providerModelDefinitionBatchRegistryRequest(env, {
+          provider: connection.provider,
+          models
+        });
+        if (!Array.isArray(saved.records) || saved.records.length !== models.length) {
+          throw new Error('provider_model_definition_storage_response_invalid');
+        }
+        counts.modelDefinitions.created += Number(saved.created || 0);
+        counts.modelDefinitions.updated += Number(saved.updated || 0);
+        counts.modelDefinitions.stale += Number(saved.stale || 0);
+        counts.modelDefinitions.unchanged += Number(saved.unchanged || 0);
+        persistedModelDefinitions += models.length;
+        modelRecords.push(...saved.records);
+      }
+
+      const accessIsConnectionScoped =
+        discovery.accessObservation?.scope === 'providerConnection' &&
+        discovery.accessObservation?.availability === 'available' &&
+        discovery.accessObservation?.accessSource === 'provider_api';
+
+      if (accessIsConnectionScoped && modelRecords.length > 0) {
+        for (let offset = 0; offset < modelRecords.length; offset += 200) {
+          if (Date.now() >= deadline) return partial('discovery_run_budget_exhausted');
+          const models = modelRecords.slice(offset, offset + 200).map((record) => ({
+            providerModelDefinitionId: record.id,
+            providerModelId: record.providerModelId
+          }));
+          const accessSaved = await connectionModelAccessDiscoveryBatchRegistryRequest(env, {
+            providerConnectionId: connection.id,
+            provider: connection.provider,
+            observedAt: discovery.accessObservation.observedAt,
+            models
+          });
+          counts.connectionModelAccess.created += Number(accessSaved.created || 0);
+          counts.connectionModelAccess.updated += Number(accessSaved.updated || 0);
+          counts.connectionModelAccess.unchanged += Number(accessSaved.unchanged || 0);
+        }
+      }
+
+      return jsonResponse(200, {
+        status: 'completed',
+        provider: connection.provider,
+        providerConnectionId: connection.id,
+        ...counts,
+        paginationComplete: true,
+        nextCursor: null
+      });
+    } catch (error) {
+      const code = safeProviderModelDiscoveryError(error);
+      const hasPersisted = persistedModelDefinitions > 0;
+      return jsonResponse(hasPersisted ? 207 : 502, {
+        status: hasPersisted ? 'partial' : 'failed',
+        provider: connection.provider,
+        providerConnectionId: connection.id,
+        ...counts,
+        error: code,
+        retryable: hasPersisted,
+        resumeFromStart: hasPersisted,
+        nextCursor: null
+      });
+    }
+  }
+
+  return jsonResponse(404, { error: 'route_not_found' });
+}
+
 async function handleOwnerRoute(path, request, env) {
   await authorizeOwner(request, env);
   const body = await readJsonBody(request);
+  if (path.startsWith('/owner/provider-model-definitions/')) return handleOwnerProviderModelDefinitionRoute(path, body, env);
   if (path.startsWith('/owner/provider-principals/')) return handleOwnerProviderPrincipalRoute(path, body, env);
   if (path.startsWith('/owner/provider-connections/')) return handleOwnerProviderConnectionRoute(path, body, env);
   const registry = await loadRegistry(env);
@@ -1104,6 +1336,9 @@ const REGISTRY_INDEX_PREFIXES = Object.freeze([
 ]);
 const MAX_REGISTRY_STORAGE_RECORDS = 5000;
 const MAX_REGISTRY_PAGE_SIZE = 200;
+const MAX_REGISTRY_INTERNAL_BODY_BYTES = 2 * 1024 * 1024;
+const MAX_MODEL_DEFINITION_BATCH_SIZE = 200;
+const MAX_CONNECTION_MODEL_ACCESS_BATCH_SIZE = 200;
 
 async function readRegistryInternalBody(request) {
   try {
@@ -1112,6 +1347,59 @@ async function readRegistryInternalBody(request) {
   } catch {
     return null;
   }
+}
+
+async function readRegistryInternalBatchBody(request) {
+  const contentType = request.headers.get('Content-Type') || '';
+  if (!/^application\/json(?:\s*;|$)/i.test(contentType)) return null;
+
+  const declaredLength = request.headers.get('Content-Length');
+  if (declaredLength !== null) {
+    if (!/^\d+$/.test(declaredLength)) return null;
+    if (Number(declaredLength) > MAX_REGISTRY_INTERNAL_BODY_BYTES) return null;
+  }
+
+  const reader = request.body?.getReader();
+  if (!reader) return null;
+
+  const chunks = [];
+  let total = 0;
+
+  try {
+    while (true) {
+      const { value, done } = await reader.read();
+      if (done) break;
+
+      total += value.byteLength;
+      if (total > MAX_REGISTRY_INTERNAL_BODY_BYTES) {
+        try { await reader.cancel(); } catch {}
+        return null;
+      }
+
+      chunks.push(value);
+    }
+  } catch {
+    try { await reader.cancel(); } catch {}
+    return null;
+  }
+
+  const merged = new Uint8Array(total);
+  let offset = 0;
+  for (const chunk of chunks) {
+    merged.set(chunk, offset);
+    offset += chunk.byteLength;
+  }
+
+  let body;
+  try {
+    body = JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(merged));
+  } catch {
+    return null;
+  }
+
+  return body && typeof body === 'object' && !Array.isArray(body)
+    ? body
+    : null;
 }
 
 
@@ -1457,6 +1745,82 @@ function updateRegistryRecordIndexes(kv, previousRecord, nextRecord) {
   }
 }
 
+const MODEL_DEFINITION_BATCH_FIELDS = new Set([
+  'provider', 'providerModelId', 'displayName', 'discoverySource', 'catalogVersion',
+  'contextLength', 'inputModalities', 'outputModalities', 'declaredCapabilities',
+  'capabilityEvidenceRefs', 'publicPricingEvidence', 'modelLifecycleStatus',
+  'firstDiscoveredAt', 'lastDiscoveredAt', 'lifecycleStatusObserved'
+]);
+
+function modelDefinitionNaturalIdentity(provider, providerModelId) {
+  return JSON.stringify([provider, providerModelId]);
+}
+
+function lifecycleRank(status) {
+  return status === 'disabled' ? 2 : status === 'deprecated' ? 1 : 0;
+}
+
+function mergeProviderModelDefinition(previous, incoming, id) {
+  const {
+    lifecycleStatusObserved = false,
+    ...canonicalIncoming
+  } = incoming;
+
+  if (!previous) {
+    return validateVersionedRegistryRecord({
+      schemaVersion: 1,
+      type: 'providerModelDefinition',
+      id,
+      ...canonicalIncoming
+    });
+  }
+
+  const incomingTime = Date.parse(canonicalIncoming.lastDiscoveredAt);
+  const previousTime = Date.parse(previous.lastDiscoveredAt);
+
+  // A stale observation must never overwrite newer canonical metadata.
+  if (incomingTime <= previousTime) return previous;
+
+  const contextLength = canonicalIncoming.contextLength === null
+    ? previous.contextLength
+    : canonicalIncoming.contextLength;
+
+  const chooseArray = (field) =>
+    canonicalIncoming[field].length > 0 ? canonicalIncoming[field] : previous[field];
+
+  const displayName = canonicalIncoming.displayName === canonicalIncoming.providerModelId &&
+      previous.displayName !== previous.providerModelId
+    ? previous.displayName
+    : canonicalIncoming.displayName;
+
+  // Missing lifecycle metadata is not an instruction to reactivate/deactivate.
+  const modelLifecycleStatus = lifecycleStatusObserved === true
+    ? canonicalIncoming.modelLifecycleStatus
+    : previous.modelLifecycleStatus;
+
+  const merged = {
+    schemaVersion: 1,
+    type: 'providerModelDefinition',
+    id: previous.id,
+    provider: previous.provider,
+    providerModelId: previous.providerModelId,
+    displayName,
+    discoverySource: canonicalIncoming.discoverySource,
+    catalogVersion: previous.catalogVersion || canonicalIncoming.catalogVersion,
+    contextLength,
+    inputModalities: chooseArray('inputModalities'),
+    outputModalities: chooseArray('outputModalities'),
+    declaredCapabilities: chooseArray('declaredCapabilities'),
+    capabilityEvidenceRefs: chooseArray('capabilityEvidenceRefs'),
+    publicPricingEvidence: chooseArray('publicPricingEvidence'),
+    modelLifecycleStatus,
+    firstDiscoveredAt: previous.firstDiscoveredAt,
+    lastDiscoveredAt: new Date(Math.max(incomingTime, previousTime)).toISOString()
+  };
+
+  return validateVersionedRegistryRecord(merged);
+}
+
 function rebuildRegistryRecordIndexes(kv, transactionSync) {
   const records = [];
   for (const type of REGISTRY_RECORD_FAMILIES) {
@@ -1488,6 +1852,343 @@ export class AIRegistry {
 
   async fetch(request) {
     const url = new URL(request.url);
+
+    if (
+      url.pathname === '/registry/v1/connection-model-access/discovery-upsert-batch' &&
+      request.method === 'POST'
+    ) {
+      const body = await readRegistryInternalBatchBody(request);
+      if (
+        !body ||
+        Object.keys(body).some((key) => !['providerConnectionId', 'provider', 'observedAt', 'models'].includes(key)) ||
+        typeof body.providerConnectionId !== 'string' || !PROVIDER_CONNECTION_ID.test(body.providerConnectionId) ||
+        typeof body.provider !== 'string' || !Object.hasOwn(PROVIDERS, body.provider) ||
+        typeof body.observedAt !== 'string' ||
+        !Number.isFinite(Date.parse(body.observedAt)) ||
+        new Date(body.observedAt).toISOString() !== body.observedAt ||
+        !Array.isArray(body.models) || body.models.length < 1 ||
+        body.models.length > MAX_CONNECTION_MODEL_ACCESS_BATCH_SIZE
+      ) {
+        return jsonResponse(400, { error: 'registry_model_access_batch_invalid' });
+      }
+
+      try {
+        const incomingModels = [];
+        const batchPairs = new Set();
+
+        for (const incoming of body.models) {
+          if (
+            !incoming || typeof incoming !== 'object' || Array.isArray(incoming) ||
+            Object.keys(incoming).some((key) => !['providerModelDefinitionId', 'providerModelId'].includes(key)) ||
+            typeof incoming.providerModelDefinitionId !== 'string' ||
+            !/^[A-Za-z0-9][A-Za-z0-9._-]{0,99}$/.test(incoming.providerModelDefinitionId) ||
+            typeof incoming.providerModelId !== 'string' || !incoming.providerModelId.trim() ||
+            incoming.providerModelId.length > 160 || /[\u0000-\u001f\u007f]/.test(incoming.providerModelId)
+          ) {
+            throw new Error('registry_model_access_batch_record_invalid');
+          }
+
+          const pair = JSON.stringify([body.providerConnectionId, incoming.providerModelDefinitionId]);
+          if (batchPairs.has(pair)) throw new Error('registry_model_access_identity_conflict');
+          batchPairs.add(pair);
+          incomingModels.push(incoming);
+        }
+
+        const outcome = this.ctx.storage.transactionSync(() => {
+          const kv = this.ctx.storage.kv;
+          const connectionKey = registryRecordStorageKey(
+            'providerConnection', { id: body.providerConnectionId }
+          );
+          const connectionRaw = kv.get(connectionKey);
+          if (connectionRaw === undefined) throw new Error('registry_model_access_connection_not_found');
+          const connection = validateStoredRegistryRecord(
+            connectionKey, 'providerConnection', connectionRaw
+          );
+          if (connection.provider !== body.provider) {
+            throw new Error('registry_model_access_provider_mismatch');
+          }
+
+          const entries = listRegistryStorageEntries(kv, {
+            prefix: registryRecordStoragePrefix('connectionModelAccess'),
+            limit: MAX_REGISTRY_STORAGE_RECORDS + 1
+          });
+          if (entries.length > MAX_REGISTRY_STORAGE_RECORDS) {
+            throw new Error('registry_rebuild_limit_exceeded');
+          }
+
+          const existingByPair = new Map();
+          const existingIds = new Set();
+          for (const [key, value] of entries) {
+            const access = validateStoredRegistryRecord(
+              key, 'connectionModelAccess', value
+            );
+            const pair = JSON.stringify([
+              access.providerConnectionId,
+              access.providerModelDefinitionId
+            ]);
+            if (existingByPair.has(pair) || existingIds.has(access.id)) {
+              throw new Error('registry_model_access_identity_conflict');
+            }
+            existingByPair.set(pair, access);
+            existingIds.add(access.id);
+          }
+
+          const newAccessCount = incomingModels.reduce((count, incoming) => {
+            const pair = JSON.stringify([body.providerConnectionId, incoming.providerModelDefinitionId]);
+            return count + (existingByPair.has(pair) ? 0 : 1);
+          }, 0);
+          if (entries.length + newAccessCount > MAX_REGISTRY_STORAGE_RECORDS) {
+            throw new Error('registry_rebuild_limit_exceeded');
+          }
+
+          let created = 0;
+          let updated = 0;
+          let unchanged = 0;
+
+          for (const incoming of incomingModels) {
+            const modelKey = registryRecordStorageKey(
+              'providerModelDefinition', { id: incoming.providerModelDefinitionId }
+            );
+            const modelRaw = kv.get(modelKey);
+            if (modelRaw === undefined) throw new Error('registry_model_access_model_not_found');
+            const model = validateStoredRegistryRecord(
+              modelKey, 'providerModelDefinition', modelRaw
+            );
+            if (model.provider !== body.provider || model.providerModelId !== incoming.providerModelId) {
+              throw new Error('registry_model_access_provider_mismatch');
+            }
+
+            const pair = JSON.stringify([body.providerConnectionId, model.id]);
+            const previous = existingByPair.get(pair);
+            if (previous?.lastDiscoveryAt &&
+                Date.parse(body.observedAt) <= Date.parse(previous.lastDiscoveryAt)) {
+              unchanged += 1;
+              continue;
+            }
+
+            let accessId = previous?.id || null;
+            if (!accessId) {
+              for (let attempt = 0; attempt < 5; attempt += 1) {
+                const candidateId = crypto.randomUUID();
+                if (!existingIds.has(candidateId)) {
+                  accessId = candidateId;
+                  break;
+                }
+              }
+              if (!accessId) throw new Error('registry_model_access_identity_conflict');
+            }
+
+            const record = validateVersionedRegistryRecord({
+              schemaVersion: 1,
+              type: 'connectionModelAccess',
+              id: accessId,
+              providerConnectionId: body.providerConnectionId,
+              providerModelDefinitionId: model.id,
+              availability: 'available',
+              accessSource: 'provider_api',
+              entitlementStatus: previous?.entitlementStatus ?? 'unknown',
+              billingEvidence: previous?.billingEvidence ?? null,
+              lastDiscoveryAt: body.observedAt,
+              lastTest: previous?.lastTest ?? null,
+              lastTestedAt: previous?.lastTestedAt ?? null,
+              accessExpiresAt: previous?.accessExpiresAt ?? null
+            });
+
+            const key = registryRecordStorageKey('connectionModelAccess', record);
+            updateRegistryRecordIndexes(kv, previous, record);
+            kv.put(key, record);
+            existingByPair.set(pair, record);
+            existingIds.add(record.id);
+            if (previous) updated += 1;
+            else created += 1;
+          }
+
+          return { created, updated, unchanged };
+        });
+
+        return jsonResponse(200, { saved: true, ...outcome });
+      } catch (error) {
+        return registryInternalError(error);
+      }
+    }
+
+    if (
+      url.pathname === '/registry/v1/provider-model-definitions/upsert-batch' &&
+      request.method === 'POST'
+    ) {
+      const body = await readRegistryInternalBatchBody(request);
+
+      if (
+        !body ||
+        Object.keys(body).some((key) => !['provider', 'models'].includes(key)) ||
+        typeof body.provider !== 'string' ||
+        !Object.hasOwn(PROVIDERS, body.provider) ||
+        !Array.isArray(body.models) ||
+        body.models.length < 1 ||
+        body.models.length > MAX_MODEL_DEFINITION_BATCH_SIZE
+      ) {
+        return jsonResponse(400, { error: 'registry_model_batch_invalid' });
+      }
+
+      try {
+        const incomingModels = [];
+        const batchIdentities = new Set();
+
+        for (const incoming of body.models) {
+          if (
+            !incoming ||
+            typeof incoming !== 'object' ||
+            Array.isArray(incoming) ||
+            Object.keys(incoming).some((key) => !MODEL_DEFINITION_BATCH_FIELDS.has(key)) ||
+            (Object.hasOwn(incoming, 'lifecycleStatusObserved') && typeof incoming.lifecycleStatusObserved !== 'boolean') ||
+            incoming.provider !== body.provider
+          ) {
+            throw new Error('registry_model_batch_record_invalid');
+          }
+
+          const {
+            lifecycleStatusObserved = false,
+            ...canonicalIncoming
+          } = incoming;
+          const candidate = validateVersionedRegistryRecord({
+            schemaVersion: 1,
+            type: 'providerModelDefinition',
+            id: 'batch-validation-id',
+            ...canonicalIncoming
+          });
+
+          const identity = modelDefinitionNaturalIdentity(
+            candidate.provider,
+            candidate.providerModelId
+          );
+
+          if (batchIdentities.has(identity)) {
+            throw new Error('registry_model_identity_conflict');
+          }
+
+          batchIdentities.add(identity);
+          incomingModels.push({ ...canonicalIncoming, lifecycleStatusObserved });
+        }
+
+        const outcome = this.ctx.storage.transactionSync(() => {
+          const kv = this.ctx.storage.kv;
+          const entries = listRegistryStorageEntries(kv, {
+            prefix: registryRecordStoragePrefix('providerModelDefinition'),
+            limit: MAX_REGISTRY_STORAGE_RECORDS + 1
+          });
+
+          if (entries.length > MAX_REGISTRY_STORAGE_RECORDS) {
+            throw new Error('registry_rebuild_limit_exceeded');
+          }
+
+          // One bounded storage scan and one natural-identity map per batch.
+          const existingByIdentity = new Map();
+
+          for (const [key, value] of entries) {
+            const existing = validateStoredRegistryRecord(
+              key,
+              'providerModelDefinition',
+              value
+            );
+
+            const identity = modelDefinitionNaturalIdentity(
+              existing.provider,
+              existing.providerModelId
+            );
+
+            if (existingByIdentity.has(identity)) {
+              throw new Error('registry_model_identity_conflict');
+            }
+
+            existingByIdentity.set(identity, existing);
+          }
+
+          const newModelCount = incomingModels.reduce((count, incoming) => {
+            const identity = modelDefinitionNaturalIdentity(incoming.provider, incoming.providerModelId);
+            return count + (existingByIdentity.has(identity) ? 0 : 1);
+          }, 0);
+          if (entries.length + newModelCount > MAX_REGISTRY_STORAGE_RECORDS) {
+            throw new Error('registry_rebuild_limit_exceeded');
+          }
+
+          const reservedIds = new Set();
+          const saved = [];
+          let created = 0;
+          let updated = 0;
+          let stale = 0;
+          let unchanged = 0;
+
+          for (const incoming of incomingModels) {
+            const identity = modelDefinitionNaturalIdentity(
+              incoming.provider,
+              incoming.providerModelId
+            );
+            const previous = existingByIdentity.get(identity);
+
+            let id = previous?.id || null;
+
+            if (!id) {
+              for (let attempt = 0; attempt < 5; attempt += 1) {
+                const candidateId = crypto.randomUUID();
+                const candidateKey = registryRecordStorageKey(
+                  'providerModelDefinition',
+                  { id: candidateId }
+                );
+
+                if (!reservedIds.has(candidateId) && kv.get(candidateKey) === undefined) {
+                  id = candidateId;
+                  break;
+                }
+              }
+
+              if (!id) throw new Error('registry_model_definition_id_collision');
+            }
+
+            reservedIds.add(id);
+
+            const record = mergeProviderModelDefinition(previous, incoming, id);
+
+            if (previous && record === previous) {
+              stale += 1;
+              unchanged += 1;
+              saved.push({ id: previous.id, providerModelId: previous.providerModelId, disposition: 'stale' });
+              continue;
+            }
+
+            const key = registryRecordStorageKey('providerModelDefinition', record);
+
+            // Natural identity is immutable; ID is preserved on every update.
+            if (previous && key !== registryRecordStorageKey(
+              'providerModelDefinition',
+              previous
+            )) {
+              throw new Error('registry_model_identity_immutable');
+            }
+
+            updateRegistryRecordIndexes(kv, previous, record);
+            kv.put(key, record);
+
+            existingByIdentity.set(identity, record);
+
+            if (previous) updated += 1;
+            else created += 1;
+
+            saved.push({
+              id: record.id,
+              providerModelId: record.providerModelId,
+              disposition: previous ? 'updated' : 'created'
+            });
+          }
+
+          return { created, updated, stale, unchanged, records: saved };
+        });
+
+        return jsonResponse(200, { saved: true, ...outcome });
+      } catch (error) {
+        return registryInternalError(error);
+      }
+    }
+
     if (url.pathname === '/registry/v1/provider-connection/upsert' && request.method === 'POST') {
       const body = await readRegistryInternalBody(request);
       if (!body || Object.keys(body).some((key) => !['record', 'fingerprintCandidates', 'expectedUpdatedAt'].includes(key)) ||
@@ -1938,7 +2639,7 @@ export default {
                           : 500;
       const safeCodes = new Set([
         'gateway_auth_not_configured', 'owner_access_denied', 'telegram_init_data_missing_or_invalid',
-        'provider_connection_input_invalid', 'provider_connection_id_invalid', 'provider_connection_page_limit_invalid',
+        'provider_connection_input_invalid', 'provider_model_definition_page_limit_invalid', 'provider_model_definition_cursor_invalid', 'provider_connection_id_invalid', 'provider_connection_page_limit_invalid',
         'provider_connection_cursor_invalid', 'provider_connection_not_found', 'provider_connection_provider_immutable',
         'provider_connection_storage_unavailable', 'provider_principal_page_limit_invalid', 'provider_principal_cursor_invalid',
         'provider_principal_input_invalid', 'provider_principal_id_invalid', 'provider_principal_scope_invalid', 'provider_principal_identifier_invalid',
