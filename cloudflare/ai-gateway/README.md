@@ -31,6 +31,7 @@ The Cloudflare Worker provides owner-only model administration and an authentica
 ## Provider model discovery
 
 - Together AI discovery uses its documented fixed `GET https://api.together.ai/v1/models` endpoint through the encrypted Together ProviderConnection. Its documented response is a top-level JSON array listing Together's open-source models. This is provider-global catalogue metadata, not proof that the selected connection can invoke every listed model; it therefore creates no `ConnectionModelAccess` records.
+- The owner AI panel supports saving an encrypted Together ProviderConnection, selecting it, and running the owner-only model discovery route from the Mini App. The operation calls the model-list endpoint only; it does not send an inference request.
 - Together model IDs, display names, declared model type and context length are normalized. The documented `pricing` object is not imported as billing evidence in this phase; no price-shaped field creates a free entitlement, plan or quota.
 - Together catalogue discovery and chat inference use the same documented API host, `https://api.together.ai`, while retaining their separate fixed endpoints. This aligns the existing chat-completion base URL with Together's current OpenAI-compatibility documentation; request format, model IDs, routing policy and credentials are unchanged.
 - Cloudflare account-scoped discovery and Z.AI dynamic model discovery remain deferred pending their separate account-context and documented-endpoint designs.
