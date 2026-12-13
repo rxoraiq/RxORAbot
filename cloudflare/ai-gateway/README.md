@@ -9,6 +9,7 @@ The Cloudflare Worker provides owner-only model administration and an authentica
 - Owner IDs come only from the Cloudflare Worker secret `OWNER_TELEGRAM_IDS`; usernames and browser-supplied identity fields are not trusted.
 - The Worker uses fixed HTTPS provider URLs, rejects redirects, bounds request/response sizes, and never returns provider API keys or encrypted key material.
 - API keys are encrypted inside the Worker using AES-256-GCM and the Cloudflare secret `VAULT_ENCRYPTION_KEY` before they are stored in the SQLite-backed Durable Object.
+- ProviderConnection and ProviderPrincipal owner routes also require the dedicated `PROVIDER_FINGERPRINT_KEYRING` Worker secret. It uses versioned HMAC-SHA-256 and must remain independent from `VAULT_ENCRYPTION_KEY`; raw key material is never returned or logged.
 
 ## Free-first policy
 
@@ -81,6 +82,12 @@ The Cloudflare Worker provides owner-only model administration and an authentica
 
 ## Deployment prerequisites
 
-Set numeric `TELEGRAM_BOT_ID` and exact HTTPS `APP_ORIGIN` in `wrangler.jsonc`. `secrets.required` declares `OWNER_TELEGRAM_IDS` and `VAULT_ENCRYPTION_KEY`; configure both as Cloudflare Worker secrets. Wrangler validates their presence during deployment. Configure GitHub Actions secrets `CLOUDFLARE_API_TOKEN` and `CLOUDFLARE_ACCOUNT_ID`. The manual GitHub Actions workflow runs tests and `wrangler deploy --dry-run` before deployment. After Worker deployment, set `window.RXORA_AI_GATEWAY_URL` in the Mini App's public runtime config and separately release the Mini App through TgCloud after reviewing its status and diff.
+Set numeric `TELEGRAM_BOT_ID` and exact HTTPS `APP_ORIGIN` in `wrangler.jsonc`. `secrets.required` declares `OWNER_TELEGRAM_IDS`, `VAULT_ENCRYPTION_KEY`, and `PROVIDER_FINGERPRINT_KEYRING`; configure all three as Cloudflare Worker secrets. The fingerprint keyring must be generated locally as a fresh 32-byte key, independent from the vault key. Generate a JSON value with:
+
+```sh
+node -e "console.log(JSON.stringify({activeKeyVersion:'v1',keys:{v1:require('node:crypto').randomBytes(32).toString('base64')}}))"
+```
+
+Then set it interactively with `npx wrangler secret put PROVIDER_FINGERPRINT_KEYRING`. Keep a secure offline backup of the keyring and retain older key versions during rotation until re-indexing is complete. Never commit the generated value or put it in GitHub Actions secrets or chat. Wrangler validates required Worker secrets during deployment. Configure GitHub Actions secrets `CLOUDFLARE_API_TOKEN` and `CLOUDFLARE_ACCOUNT_ID`. The manual GitHub Actions workflow runs tests and `wrangler deploy --dry-run` before deployment. After Worker deployment, set `window.RXORA_AI_GATEWAY_URL` in the Mini App's public runtime config and separately release the Mini App through TgCloud after reviewing its status and diff.
 
 No deployment, Git commit/push, TgCloud push, or TgCloud schema migration is performed by the source patch installer.

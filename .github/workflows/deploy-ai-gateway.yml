@@ -38,7 +38,7 @@ jobs:
           const binding = config.durable_objects?.bindings?.find((item) => item.name === 'AI_REGISTRY' && item.class_name === 'AIRegistry');
           const migration = config.migrations?.find((item) => Array.isArray(item.new_sqlite_classes) && item.new_sqlite_classes.includes('AIRegistry'));
           const requiredSecrets = new Set(config.secrets?.required || []);
-          for (const name of ['OWNER_TELEGRAM_IDS', 'VAULT_ENCRYPTION_KEY']) {
+          for (const name of ['OWNER_TELEGRAM_IDS', 'VAULT_ENCRYPTION_KEY', 'PROVIDER_FINGERPRINT_KEYRING']) {
             if (!requiredSecrets.has(name)) throw new Error(`Missing required Worker secret declaration: ${name}`);
           }
           if (!/^\d{5,20}$/.test(botId)) throw new Error('Set numeric TELEGRAM_BOT_ID in wrangler.jsonc; do not use the Bot API token.');

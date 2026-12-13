@@ -30,7 +30,8 @@
   "secrets": {
     "required": [
       "OWNER_TELEGRAM_IDS",
-      "VAULT_ENCRYPTION_KEY"
+      "VAULT_ENCRYPTION_KEY",
+      "PROVIDER_FINGERPRINT_KEYRING"
     ]
   },
   "compatibility_flags": [
