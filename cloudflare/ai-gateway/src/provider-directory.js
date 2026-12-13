@@ -67,7 +67,7 @@ const rawProviders = [
 const activeProviderKeys = new Set([
   'openai','groq','deepseek','openrouter','together','mistral','zai','cloudflare'
 ]);
-const discoveryProviderKeys = new Set(['openai','groq','deepseek','mistral']);
+const discoveryProviderKeys = new Set(['openai','groq','deepseek','mistral','together']);
 
 export const PROVIDER_DIRECTORY_SOURCES = Object.freeze([
   Object.freeze({
@@ -98,6 +98,13 @@ export const PROVIDER_DIRECTORY_SOURCES = Object.freeze([
     snapshot: 'Fetched by owner-triggered sync using a selected encrypted OpenRouter connection.'
   }),
   Object.freeze({
+    id: 'together_model_list_api', name: 'Together AI model list API',
+    url: 'https://docs.together.ai/reference/models', repository: 'https://docs.together.ai/reference/models',
+    license: 'Provider API terms',
+    role: 'Official authenticated model-list endpoint. Provider-global open-source catalogue metadata only; does not establish account access, billing tier or free entitlement. The API pricing object is not normalized into billing evidence in this phase.',
+    snapshot: 'Official API reference reviewed 2026-12-13.'
+  }),
+  Object.freeze({
     id: 'openrouter_free_models', name: 'OpenRouter free-model policy',
     url: 'https://openrouter.ai/collections/free-models/', repository: 'https://openrouter.ai/collections/free-models/',
     license: 'Provider documentation',
@@ -109,6 +116,7 @@ export const PROVIDER_DIRECTORY_SOURCES = Object.freeze([
 const NON_FREE_SNAPSHOT_IDS = new Set(['anthropic','deepseek','openai','perplexity','together','chutes']);
 const SOURCE_LINK_OVERRIDES = Object.freeze({
   cloudflare: `${FREE_DIRECTORY_URL}#cloudflare-workers-ai`,
+  together: 'https://docs.together.ai/reference/models',
   mistral: `${FREE_DIRECTORY_URL}#mistral-ai`,
   'ibm-watsonx-ai': `${FREE_DIRECTORY_URL}#ibm-watsonxai`,
   chutes: 'https://chutes.ai/docs/getting-started/authentication/'
@@ -123,7 +131,7 @@ const providers = rawProviders.map(([id, name, category, offerSummary, compatibi
       : providerKey
         ? 'chat_only'
         : 'directory_only';
-  const sourceId = id === 'openrouter' ? 'openrouter_free_models' : NON_FREE_SNAPSHOT_IDS.has(id) ? 'models_dev' : 'awesome_free_ai_providers';
+  const sourceId = id === 'openrouter' ? 'openrouter_free_models' : id === 'together' ? 'together_model_list_api' : NON_FREE_SNAPSHOT_IDS.has(id) ? 'models_dev' : 'awesome_free_ai_providers';
   return Object.freeze({
     id,
     name,
@@ -139,7 +147,7 @@ const providers = rawProviders.map(([id, name, category, offerSummary, compatibi
       : sourceId === 'openrouter_free_models'
         ? 'https://openrouter.ai/collections/free-models/'
         : `${FREE_DIRECTORY_URL}${id}`),
-    sourceSnapshot: sourceId === 'models_dev' ? 'Metadata directory reference only' : sourceId === 'openrouter_free_models' ? 'Live provider policy page' : SNAPSHOT_DATE
+    sourceSnapshot: sourceId === 'models_dev' ? 'Metadata directory reference only' : sourceId === 'openrouter_free_models' ? 'Live provider policy page' : sourceId === 'together_model_list_api' ? 'Official API reference reviewed 2026-12-13' : SNAPSHOT_DATE
   });
 });
 

@@ -3026,6 +3026,53 @@ test('Owner model discovery persists provider definitions and connection-scoped 
   }
 });
 
+test('Owner Together discovery stores global model definitions without connection access records', async () => {
+  const env = makeEnv();
+  const secret = 'together-owner-discovery-secret-123';
+  const created = await aiGatewayWorker.fetch(ownerRequest('/owner/provider-connections/save', {
+    provider: 'together', apiKey: secret
+  }), env);
+  assert.equal(created.status, 200, await created.clone().text());
+  const connectionId = (await created.json()).connection.id;
+
+  const originalFetch = globalThis.fetch;
+  globalThis.fetch = async (request) => {
+    assert.equal(request.url, 'https://api.together.ai/v1/models');
+    assert.equal(request.method, 'GET');
+    assert.equal(request.headers.get('Authorization'), 'Bearer ' + secret);
+    return new Response(JSON.stringify([
+      {
+        id: 'Qwen/Qwen-Owner-Integration-Test', object: 'model', created: 1692896905,
+        type: 'chat', display_name: 'Qwen Owner Test', organization: 'Qwen',
+        context_length: 32768, pricing: { input: 0, output: 0 }
+      }
+    ]), { status: 200, headers: { 'Content-Type': 'application/json' } });
+  };
+
+  try {
+    const discovered = await aiGatewayWorker.fetch(ownerRequest(
+      '/owner/provider-model-definitions/discover', { providerConnectionId: connectionId }
+    ), env);
+    const payload = await discovered.json();
+    assert.equal(discovered.status, 200, JSON.stringify(payload));
+    assert.equal(payload.status, 'completed');
+    assert.equal(payload.provider, 'together');
+    assert.equal(payload.discovered, 1);
+    assert.equal(payload.modelDefinitions.created, 1);
+    assert.equal(payload.connectionModelAccess.created, 0);
+    assert.equal(JSON.stringify(payload).includes(secret), false);
+
+    const models = [...env.AI_REGISTRY.storage.kv.list({ prefix: 'providerModelDefinition:v1:', limit: 10 }).values()];
+    assert.equal(models.length, 1);
+    assert.equal(models[0].providerModelId, 'Qwen/Qwen-Owner-Integration-Test');
+    assert.equal(models[0].catalogVersion, 'together-models-api-v1');
+    assert.deepEqual(models[0].publicPricingEvidence, []);
+    assert.equal(env.AI_REGISTRY.storage.kv.list({ prefix: 'connectionModelAccess:v1:', limit: 10 }).size, 0);
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
 test('Owner model discovery preserves existing ConnectionModelAccess identity, billing, test and expiry evidence', async () => {
   const env = makeEnv();
   const created = await aiGatewayWorker.fetch(ownerRequest('/owner/provider-connections/save', {

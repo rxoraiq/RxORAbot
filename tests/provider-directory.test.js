@@ -24,17 +24,23 @@ test('directory-only candidates cannot be mistaken for integrated providers or f
   assert.equal(PROVIDER_DIRECTORY.find((item) => item.id === 'groq').integrationState, 'chat_and_provider_catalog');
   assert.equal(PROVIDER_DIRECTORY.find((item) => item.id === 'openrouter').integrationState, 'chat_and_public_catalog');
   assert.equal(PROVIDER_DIRECTORY.find((item) => item.id === 'openrouter').sourceId, 'openrouter_free_models');
+  assert.equal(PROVIDER_DIRECTORY.find((item) => item.id === 'together').integrationState, 'chat_and_provider_catalog');
+  assert.equal(PROVIDER_DIRECTORY.find((item) => item.id === 'together').sourceId, 'together_model_list_api');
+  assert.equal(PROVIDER_DIRECTORY.find((item) => item.id === 'together').freeEntitlementVerified, false);
 });
 
 test('directory identifies source licenses and separates metadata sources from billing evidence', () => {
   const modelsDev = PROVIDER_DIRECTORY_SOURCES.find((item) => item.id === 'models_dev');
   const freeList = PROVIDER_DIRECTORY_SOURCES.find((item) => item.id === 'awesome_free_ai_providers');
   const liteLlm = PROVIDER_DIRECTORY_SOURCES.find((item) => item.id === 'litellm_provider_reference');
+  const togetherApi = PROVIDER_DIRECTORY_SOURCES.find((item) => item.id === 'together_model_list_api');
   assert.equal(modelsDev.license, 'MIT');
   assert.equal(freeList.license, 'CC0-1.0');
   assert.equal(liteLlm.license, 'NOASSERTION');
+  assert.equal(togetherApi.url, 'https://docs.together.ai/reference/models');
   assert.match(modelsDev.role, /Never proves account access or free entitlement/);
   assert.match(freeList.role, /Not billing evidence/);
+  assert.match(togetherApi.role, /does not establish account access, billing tier or free entitlement/);
 });
 
 test('directory filtering is deterministic and rejects malformed search values', () => {
