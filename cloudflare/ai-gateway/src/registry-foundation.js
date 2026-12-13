@@ -19,7 +19,7 @@ const SUBJECT_TYPES = new Set(['providerConnection', 'providerPrincipal', 'provi
 const RESERVATION_STATES = new Set(['pending', 'dispatching', 'committed', 'released', 'expired', 'uncertain']);
 const AVAILABILITY = new Set(['available', 'unavailable', 'unknown']);
 const CONFIDENCE = new Set(['high', 'medium', 'low']);
-const MODEL_MODALITIES = new Set(['text', 'image', 'audio', 'video', 'document', 'pdf', 'embedding']);
+const MODEL_MODALITIES = new Set(['text', 'image', 'audio', 'video', 'document', 'pdf', 'file', 'embedding', 'speech', 'transcription', 'rerank', 'decisions']);
 const MODEL_DECLARED_CAPABILITIES = new Set([
   'textChat', 'multilingual', 'reasoning', 'vision', 'documentUnderstanding', 'pdf', 'ocr',
   'audioInput', 'audioOutput', 'embeddings', 'reranking', 'functionCalling', 'structuredOutput',

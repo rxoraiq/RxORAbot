@@ -9,7 +9,7 @@ const PROVIDER_MODEL_ENDPOINTS = Object.freeze({
 });
 
 const MODEL_MODALITIES = new Set([
-  'text', 'image', 'audio', 'video', 'document', 'pdf', 'embedding'
+  'text', 'image', 'audio', 'video', 'document', 'pdf', 'file', 'embedding', 'speech', 'transcription', 'rerank', 'decisions'
 ]);
 
 const MISTRAL_CAPABILITY_MAP = Object.freeze({
@@ -107,7 +107,8 @@ function normalizeModalities(value) {
       fail('provider_model_modalities_invalid');
     }
 
-    if (MODEL_MODALITIES.has(modality)) result.add(modality);
+    const canonical = modality === 'embeddings' ? 'embedding' : modality;
+    if (MODEL_MODALITIES.has(canonical)) result.add(canonical);
   }
 
   if (result.size > 16) fail('provider_model_modalities_invalid');

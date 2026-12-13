@@ -2464,6 +2464,13 @@ test('ProviderPrincipal listing is cursor-paginated and never returns fingerprin
 });
 
 
+test('ProviderModelDefinition accepts documented speech, transcription, rerank and decision modalities', () => {
+  const definition = modelDefinition('expanded-modalities', 'vendor/expanded-modalities', 'openrouter');
+  definition.inputModalities = ['text', 'image', 'audio', 'document', 'embedding', 'file', 'speech', 'transcription', 'rerank', 'decisions'];
+  definition.outputModalities = ['text', 'audio', 'speech', 'transcription', 'rerank', 'decisions'];
+  assert.equal(validateVersionedRegistryRecord(definition), definition);
+});
+
 test('ProviderModelDefinition schema keeps provider-wide catalog data separate and rejects unsupported claims', () => {
   const definition = {
     schemaVersion: 1, type: 'providerModelDefinition', id: 'model-schema-a', provider: 'openrouter',
@@ -2577,6 +2584,67 @@ test('AIRegistry refuses a ConnectionModelAccess batch that would exceed the 5,0
     providerConnectionId: ownerConnection.id,
     providerModelDefinitionId: targetModel.id
   })), undefined);
+});
+
+test('owner provider directory is authenticated, broad and never marks community offers as verified free entitlement', async () => {
+  const env = makeEnv();
+  const response = await aiGatewayWorker.fetch(ownerRequest('/owner/provider-directory/list', {}), env);
+  const payload = await response.json();
+  assert.equal(response.status, 200, JSON.stringify(payload));
+  assert.ok(payload.providerCount >= 50);
+  assert.ok(payload.providers.some((item) => item.id === 'google-gemini-api'));
+  assert.ok(payload.providers.some((item) => item.id === 'cerebras'));
+  assert.ok(payload.providers.some((item) => item.id === 'sambanova-cloud'));
+  assert.equal(payload.providers.every((item) => item.freeEntitlementVerified === false), true);
+  assert.equal(payload.providers.find((item) => item.id === 'chutes').integrationState, 'directory_only');
+  assert.equal(JSON.stringify(payload).includes('apiKey'), false);
+  const denied = await aiGatewayWorker.fetch(ownerRequest('/owner/provider-directory/list', {}, createInitData({ userId: 456 })), env);
+  assert.equal(denied.status, 403);
+});
+
+test('Owner OpenRouter public catalog sync stores global definitions only and zero prices never create access or entitlement', async () => {
+  const env = makeEnv();
+  const connectionResponse = await aiGatewayWorker.fetch(ownerRequest('/owner/provider-connections/save', {
+    provider: 'openrouter', apiKey: 'openrouter-test-key-123456'
+  }), env);
+  assert.equal(connectionResponse.status, 200, await connectionResponse.clone().text());
+  const providerConnectionId = (await connectionResponse.json()).connection.id;
+  const originalFetch = globalThis.fetch;
+  globalThis.fetch = async (request) => {
+    const requestUrl = new URL(request.url);
+    assert.equal(requestUrl.origin, 'https://openrouter.ai');
+    assert.equal(requestUrl.pathname, '/api/v1/models');
+    assert.equal(requestUrl.searchParams.get('output_modalities'), 'all');
+    assert.equal(requestUrl.searchParams.get('limit'), '200');
+    assert.equal(requestUrl.searchParams.get('offset'), '0');
+    assert.equal(request.headers.get('Authorization'), 'Bearer openrouter-test-key-123456');
+    return new Response(JSON.stringify({ data: [{
+      id: 'google/gemma-4-public-test:free', name: 'Gemma Public Test', context_length: 32768,
+      architecture: { input_modalities: ['text'], output_modalities: ['text'] },
+      supported_parameters: ['tools'], pricing: { prompt: '0', completion: '0' }
+    }], total_count: 1, links: { next: null } }), { headers: { 'Content-Type': 'application/json' } });
+  };
+  try {
+    const response = await aiGatewayWorker.fetch(ownerRequest('/owner/provider-model-definitions/sync-openrouter-catalog', { providerConnectionId }), env);
+    const payload = await response.json();
+    assert.equal(response.status, 200, JSON.stringify(payload));
+    assert.equal(payload.status, 'completed');
+    assert.equal(payload.observed, 1);
+    assert.equal(payload.zeroPriceObservations, 1);
+    const storedModels = [...env.AI_REGISTRY.storage.kv.list({ prefix: 'providerModelDefinition:v1:', limit: 10 }).values()];
+    const model = storedModels.find((item) => item.providerModelId === 'google/gemma-4-public-test:free');
+    assert.ok(model, 'catalog sync must store the provider model definition');
+    assert.equal(model.discoverySource, 'public_catalog');
+    assert.equal(model.publicPricingEvidence[0].inputPrice, 0);
+    assert.equal(Object.hasOwn(model, 'entitlementStatus'), false);
+    assert.equal(env.AI_REGISTRY.storage.kv.list({ prefix: 'connectionModelAccess:v1:', limit: 10 }).size, 0);
+  } finally { globalThis.fetch = originalFetch; }
+});
+
+test('OpenRouter public catalog sync rejects caller-supplied URLs', async () => {
+  const env = makeEnv();
+  const response = await aiGatewayWorker.fetch(ownerRequest('/owner/provider-model-definitions/sync-openrouter-catalog', { providerConnectionId: 'connection-test', url: 'https://attacker.example' }), env);
+  assert.equal(response.status, 400);
 });
 
 test('AIRegistry atomically upserts provider model definitions in bounded batches', async () => {
