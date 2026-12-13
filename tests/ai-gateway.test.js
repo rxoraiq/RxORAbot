@@ -1275,6 +1275,27 @@ const modelDefinition = (id, providerModelId = `vendor/${id}`, provider = 'openr
   modelLifecycleStatus: 'active', firstDiscoveredAt: stamp, lastDiscoveredAt: stamp
 });
 
+function providerModelBatchInput(id, providerModelId) {
+  const model = modelDefinition(id, providerModelId, 'groq');
+
+  return {
+    provider: 'groq',
+    providerModelId: model.providerModelId,
+    displayName: model.displayName,
+    discoverySource: 'provider_api',
+    catalogVersion: 'groq-models-list-v1',
+    contextLength: model.contextLength,
+    inputModalities: model.inputModalities,
+    outputModalities: model.outputModalities,
+    declaredCapabilities: model.declaredCapabilities,
+    capabilityEvidenceRefs: model.capabilityEvidenceRefs,
+    publicPricingEvidence: model.publicPricingEvidence,
+    modelLifecycleStatus: model.modelLifecycleStatus,
+    firstDiscoveredAt: model.firstDiscoveredAt,
+    lastDiscoveredAt: model.lastDiscoveredAt
+  };
+}
+
 const connectionModelAccess = (id, providerConnectionId, providerModelDefinitionId) => ({
   schemaVersion: 1, type: 'connectionModelAccess', id,
   providerConnectionId, providerModelDefinitionId, availability: 'unknown',
@@ -2501,4 +2522,531 @@ test('ConnectionModelAccess FREE_ONLY evidence must be current, high-confidence 
   assert.throws(() => validateVersionedRegistryRecord({
     ...base, lastTest: { ...base.lastTest, operation: 'all_capabilities' }
   }), /registry_model_last_test_invalid/);
+});
+
+test('AIRegistry atomically upserts provider model definitions in bounded batches', async () => {
+  const binding = createRegistryBinding();
+  const inputs = Array.from({ length: 20 }, (_, index) =>
+    providerModelBatchInput(
+      `batch-model-${index}`,
+      `vendor/batch-${index}`
+    )
+  );
+
+  const originalList = binding.storage.kv.list.bind(binding.storage.kv);
+  let modelDefinitionScans = 0;
+
+  binding.storage.kv.list = (options = {}) => {
+    if (options.prefix === 'providerModelDefinition:v1:') {
+      modelDefinitionScans += 1;
+    }
+    return originalList(options);
+  };
+
+  const response = await registryInternalRequest(
+    binding,
+    '/registry/v1/provider-model-definitions/upsert-batch',
+    { provider: 'groq', models: inputs }
+  );
+
+  const payload = await response.json();
+
+  assert.equal(response.status, 200, JSON.stringify(payload));
+  assert.equal(payload.created, 20);
+  assert.equal(payload.updated, 0);
+  assert.equal(payload.records.length, 20);
+  assert.equal(modelDefinitionScans, 1, 'batch must scan existing models exactly once');
+
+  const stored = binding.storage.kv.list({
+    prefix: 'providerModelDefinition:v1:',
+    limit: 30
+  });
+
+  assert.equal(stored.size, 20);
+  assert.equal(
+    binding.storage.kv.get('providerModelIndex:v1:groq').recordKeys.length,
+    20
+  );
+});
+
+test('AIRegistry rejects duplicate natural model identities within one batch', async () => {
+  const binding = createRegistryBinding();
+  const first = providerModelBatchInput('duplicate-a', 'vendor/duplicate');
+  const second = providerModelBatchInput('duplicate-b', 'vendor/duplicate');
+
+  const response = await registryInternalRequest(
+    binding,
+    '/registry/v1/provider-model-definitions/upsert-batch',
+    {
+      provider: 'groq',
+      models: [
+        { ...first, discoverySource: 'provider_api' },
+        { ...second, discoverySource: 'provider_api' }
+      ]
+    }
+  );
+
+  assert.notEqual(response.status, 200);
+  assert.equal(
+    binding.storage.kv.list({
+      prefix: 'providerModelDefinition:v1:',
+      limit: 10
+    }).size,
+    0,
+    'duplicate batch must not partially persist'
+  );
+});
+
+test('AIRegistry preserves model IDs, discovery dates and known metadata on refresh', async () => {
+  const binding = createRegistryBinding();
+
+  const original = {
+    ...modelDefinition('stable-batch-model', 'vendor/stable', 'groq'),
+    catalogVersion: 'official-catalog-2026-12',
+    contextLength: 64000,
+    inputModalities: ['image', 'text'],
+    outputModalities: ['text'],
+    declaredCapabilities: ['textChat', 'vision'],
+    modelLifecycleStatus: 'disabled'
+  };
+
+  const seed = await registryInternalRequest(
+    binding,
+    '/registry/v1/record/put',
+    { record: original }
+  );
+
+  assert.equal(seed.status, 200);
+
+  const incoming = {
+    provider: 'groq',
+    providerModelId: 'vendor/stable',
+    displayName: 'vendor/stable',
+    discoverySource: 'provider_api',
+    catalogVersion: 'groq-models-list-v1',
+    contextLength: null,
+    inputModalities: [],
+    outputModalities: [],
+    declaredCapabilities: [],
+    capabilityEvidenceRefs: [],
+    publicPricingEvidence: [],
+    modelLifecycleStatus: 'active',
+    firstDiscoveredAt: '2026-12-13T10:00:00.000Z',
+    lastDiscoveredAt: '2026-12-13T11:00:00.000Z'
+  };
+
+  const refresh = await registryInternalRequest(
+    binding,
+    '/registry/v1/provider-model-definitions/upsert-batch',
+    { provider: 'groq', models: [incoming] }
+  );
+
+  const payload = await refresh.json();
+
+  assert.equal(refresh.status, 200, JSON.stringify(payload));
+  assert.equal(payload.updated, 1);
+  assert.equal(payload.records[0].id, original.id);
+
+  const stored = binding.storage.kv.get(
+    'providerModelDefinition:v1:stable-batch-model'
+  );
+
+  assert.equal(stored.id, original.id);
+  assert.equal(stored.firstDiscoveredAt, original.firstDiscoveredAt);
+  assert.equal(stored.lastDiscoveredAt, incoming.lastDiscoveredAt);
+  assert.equal(stored.catalogVersion, 'official-catalog-2026-12');
+  assert.equal(stored.contextLength, 64000);
+  assert.deepEqual(stored.inputModalities, ['image', 'text']);
+  assert.deepEqual(stored.outputModalities, ['text']);
+  assert.deepEqual(stored.declaredCapabilities, ['textChat', 'vision']);
+  assert.equal(stored.modelLifecycleStatus, 'disabled');
+});
+
+test('AIRegistry does not let stale provider observations overwrite newer records', async () => {
+  const binding = createRegistryBinding();
+
+  const original = {
+    ...modelDefinition('stale-model', 'vendor/stale', 'groq'),
+    displayName: 'Known Display Name',
+    lastDiscoveredAt: '2026-12-13T12:00:00.000Z'
+  };
+
+  const seed = await registryInternalRequest(
+    binding,
+    '/registry/v1/record/put',
+    { record: original }
+  );
+
+  assert.equal(seed.status, 200);
+
+  const incoming = {
+    provider: 'groq',
+    providerModelId: 'vendor/stale',
+    displayName: 'Old Name',
+    discoverySource: 'provider_api',
+    catalogVersion: 'groq-models-list-v1',
+    contextLength: 32000,
+    inputModalities: ['text'],
+    outputModalities: ['text'],
+    declaredCapabilities: ['textChat'],
+    capabilityEvidenceRefs: [],
+    publicPricingEvidence: [],
+    modelLifecycleStatus: 'active',
+    firstDiscoveredAt: '2026-12-12T12:00:00.000Z',
+    lastDiscoveredAt: '2026-12-13T11:00:00.000Z'
+  };
+
+  const response = await registryInternalRequest(
+    binding,
+    '/registry/v1/provider-model-definitions/upsert-batch',
+    { provider: 'groq', models: [incoming] }
+  );
+
+  const payload = await response.json();
+
+  assert.equal(response.status, 200, JSON.stringify(payload));
+  assert.equal(payload.stale, 1);
+
+  const stored = binding.storage.kv.get(
+    'providerModelDefinition:v1:stale-model'
+  );
+
+  assert.equal(stored.displayName, 'Known Display Name');
+  assert.equal(stored.contextLength, original.contextLength);
+  assert.equal(stored.lastDiscoveredAt, original.lastDiscoveredAt);
+});
+
+test('AIRegistry rolls back the entire model batch when a storage write fails', async () => {
+  const binding = createRegistryBinding();
+  const first = providerModelBatchInput('rollback-a', 'vendor/rollback-a');
+  const second = providerModelBatchInput('rollback-b', 'vendor/rollback-b');
+
+  const originalPut = binding.storage.kv.put.bind(binding.storage.kv);
+  let modelPuts = 0;
+
+  binding.storage.kv.put = (key, value) => {
+    if (key.startsWith('providerModelDefinition:v1:')) {
+      modelPuts += 1;
+      if (modelPuts === 2) throw new Error('test_batch_write_failure');
+    }
+    return originalPut(key, value);
+  };
+
+  const response = await registryInternalRequest(
+    binding,
+    '/registry/v1/provider-model-definitions/upsert-batch',
+    {
+      provider: 'groq',
+      models: [
+        { ...first, discoverySource: 'provider_api' },
+        { ...second, discoverySource: 'provider_api' }
+      ]
+    }
+  );
+
+  assert.notEqual(response.status, 200);
+
+  assert.equal(
+    binding.storage.kv.list({
+      prefix: 'providerModelDefinition:v1:',
+      limit: 10
+    }).size,
+    0
+  );
+
+  assert.equal(
+    binding.storage.kv.get('providerModelIndex:v1:groq'),
+    undefined
+  );
+});
+
+test('AIRegistry rejects oversized and non-JSON internal batch requests', async () => {
+  const binding = createRegistryBinding();
+
+  const wrongContentType = await binding.object.fetch(new Request(
+    'https://registry.internal/registry/v1/provider-model-definitions/upsert-batch',
+    {
+      method: 'POST',
+      headers: { 'Content-Type': 'text/plain' },
+      body: '{}'
+    }
+  ));
+
+  assert.equal(wrongContentType.status, 400);
+
+  const oversizedBody = JSON.stringify({
+    provider: 'groq',
+    models: [],
+    padding: 'x'.repeat(2 * 1024 * 1024)
+  });
+
+  const oversized = await binding.object.fetch(new Request(
+    'https://registry.internal/registry/v1/provider-model-definitions/upsert-batch',
+    {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: oversizedBody
+    }
+  ));
+
+  assert.equal(oversized.status, 400);
+
+  assert.equal(
+    binding.storage.kv.list({
+      prefix: 'providerModelDefinition:v1:',
+      limit: 10
+    }).size,
+    0
+  );
+});
+
+test('AIRegistry rejects batches larger than 200 records', async () => {
+  const binding = createRegistryBinding();
+
+  const models = Array.from({ length: 201 }, (_, index) =>
+    providerModelBatchInput(
+      `too-many-${index}`,
+      `vendor/too-many-${index}`
+    )
+  );
+
+  const response = await registryInternalRequest(
+    binding,
+    '/registry/v1/provider-model-definitions/upsert-batch',
+    { provider: 'groq', models }
+  );
+
+  assert.equal(response.status, 400);
+  assert.equal(
+    binding.storage.kv.list({
+      prefix: 'providerModelDefinition:v1:',
+      limit: 10
+    }).size,
+    0
+  );
+});
+
+
+test('Owner model discovery persists provider definitions and connection-scoped access without exposing credentials', async () => {
+  const env = makeEnv();
+  const secret = 'groq-owner-discovery-secret-123';
+  const created = await aiGatewayWorker.fetch(ownerRequest('/owner/provider-connections/save', {
+    provider: 'groq', apiKey: secret
+  }), env);
+  assert.equal(created.status, 200, await created.clone().text());
+  const connectionId = (await created.json()).connection.id;
+
+  const originalFetch = globalThis.fetch;
+  let requested = false;
+  globalThis.fetch = async (request) => {
+    requested = true;
+    assert.equal(request.url, 'https://api.groq.com/openai/v1/models');
+    assert.equal(request.headers.get('Authorization'), 'Bearer ' + secret);
+    return new Response(JSON.stringify({
+      object: 'list',
+      data: [{ id: 'llama-owner-discovery-test', object: 'model', owned_by: 'Meta', active: true, context_window: 131072 }]
+    }), { status: 200, headers: { 'Content-Type': 'application/json' } });
+  };
+
+  try {
+    const discovered = await aiGatewayWorker.fetch(ownerRequest(
+      '/owner/provider-model-definitions/discover', { providerConnectionId: connectionId }
+    ), env);
+    const payload = await discovered.json();
+
+    assert.equal(discovered.status, 200, JSON.stringify(payload));
+    assert.equal(payload.status, 'completed');
+    assert.equal(payload.discovered, 1);
+    assert.equal(payload.modelDefinitions.created, 1);
+    assert.equal(payload.connectionModelAccess.created, 1);
+    assert.equal(requested, true);
+    assert.equal(JSON.stringify(payload).includes(secret), false);
+    assert.equal(JSON.stringify(payload).includes('ciphertext'), false);
+
+    const model = [...env.AI_REGISTRY.storage.kv.list({
+      prefix: 'providerModelDefinition:v1:', limit: 10
+    }).values()][0];
+    assert.ok(model);
+    assert.equal(model.providerModelId, 'llama-owner-discovery-test');
+    assert.equal(model.catalogVersion, 'rxora-adapter-v1');
+
+    const accessKey = registryRecordStorageKey('connectionModelAccess', {
+      providerConnectionId: connectionId,
+      providerModelDefinitionId: model.id
+    });
+    const access = env.AI_REGISTRY.storage.kv.get(accessKey);
+    assert.ok(access);
+    assert.equal(access.availability, 'available');
+    assert.equal(access.accessSource, 'provider_api');
+    assert.equal(access.entitlementStatus, 'unknown');
+    assert.equal(access.billingEvidence, null);
+    assert.equal(access.lastTest, null);
+    assert.equal(access.lastTestedAt, null);
+
+    const listed = await aiGatewayWorker.fetch(ownerRequest(
+      '/owner/provider-model-definitions/list', { provider: 'groq', limit: 20 }
+    ), env);
+    const listedPayload = await listed.json();
+    assert.equal(listed.status, 200);
+    assert.equal(listedPayload.models.length, 1);
+    assert.equal(listedPayload.models[0].id, model.id);
+    assert.equal(JSON.stringify(listedPayload).includes(secret), false);
+
+    const denied = await aiGatewayWorker.fetch(ownerRequest(
+      '/owner/provider-model-definitions/discover',
+      { providerConnectionId: connectionId },
+      createInitData({ userId: 222222222 })
+    ), env);
+    assert.equal(denied.status, 403);
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
+test('Owner model discovery preserves existing ConnectionModelAccess identity, billing, test and expiry evidence', async () => {
+  const env = makeEnv();
+  const created = await aiGatewayWorker.fetch(ownerRequest('/owner/provider-connections/save', {
+    provider: 'groq', apiKey: 'groq-preservation-secret-987'
+  }), env);
+  assert.equal(created.status, 200, await created.clone().text());
+  const connectionId = (await created.json()).connection.id;
+  const model = modelDefinition('access-preserve-model', 'groq/access-preserve-model', 'groq');
+  const savedModel = await registryInternalRequest(env.AI_REGISTRY, '/registry/v1/record/put', { record: model });
+  assert.equal(savedModel.status, 200, await savedModel.clone().text());
+
+  const checkedAt = new Date(Date.now() - 5000).toISOString();
+  const expiresAt = new Date(Date.now() + 60 * 60 * 1000).toISOString();
+  const access = {
+    ...connectionModelAccess('access-preserve-id', connectionId, model.id),
+    lastTest: {
+      operation: 'text_chat', ok: true, checkedAt, expiresAt,
+      source: 'provider_api', confidence: 'high'
+    },
+    lastTestedAt: checkedAt,
+    accessExpiresAt: expiresAt
+  };
+  const savedAccess = await registryInternalRequest(env.AI_REGISTRY, '/registry/v1/record/put', { record: access });
+  assert.equal(savedAccess.status, 200, await savedAccess.clone().text());
+
+  const originalFetch = globalThis.fetch;
+  globalThis.fetch = async () => new Response(JSON.stringify({
+    object: 'list',
+    data: [{ id: model.providerModelId, object: 'model', owned_by: 'Meta', active: true, context_window: 131072 }]
+  }), { status: 200, headers: { 'Content-Type': 'application/json' } });
+
+  try {
+    const response = await aiGatewayWorker.fetch(ownerRequest(
+      '/owner/provider-model-definitions/discover', { providerConnectionId: connectionId }
+    ), env);
+    const payload = await response.json();
+    assert.equal(response.status, 200, JSON.stringify(payload));
+
+    const accessKey = registryRecordStorageKey('connectionModelAccess', {
+      providerConnectionId: connectionId,
+      providerModelDefinitionId: model.id
+    });
+    const stored = env.AI_REGISTRY.storage.kv.get(accessKey);
+    assert.equal(stored.id, 'access-preserve-id');
+    assert.equal(stored.lastTestedAt, checkedAt);
+    assert.deepEqual(stored.lastTest, access.lastTest);
+    assert.equal(stored.accessExpiresAt, expiresAt);
+    assert.equal(stored.entitlementStatus, 'unknown');
+    assert.equal(stored.billingEvidence, null);
+    assert.equal(stored.availability, 'available');
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
+test('Owner model discovery reports partial when access persistence fails and a retry safely completes the same listing', async () => {
+  const env = makeEnv();
+  const created = await aiGatewayWorker.fetch(ownerRequest('/owner/provider-connections/save', {
+    provider: 'groq', apiKey: 'groq-partial-secret-654'
+  }), env);
+  assert.equal(created.status, 200, await created.clone().text());
+  const connectionId = (await created.json()).connection.id;
+
+  const originalFetch = globalThis.fetch;
+  const originalGet = env.AI_REGISTRY.get.bind(env.AI_REGISTRY);
+  globalThis.fetch = async () => new Response(JSON.stringify({
+    object: 'list',
+    data: [{ id: 'groq-partial-retry-model', object: 'model', owned_by: 'Meta', active: true }]
+  }), { status: 200, headers: { 'Content-Type': 'application/json' } });
+
+  try {
+    env.AI_REGISTRY.get = (id) => {
+      const stub = originalGet(id);
+      return {
+        fetch: (url, init) => {
+          if (String(url).includes('/connection-model-access/discovery-upsert-batch')) {
+            return Promise.resolve(new Response(JSON.stringify({
+              error: 'registry_model_access_test_write_failed'
+            }), { status: 500, headers: { 'Content-Type': 'application/json' } }));
+          }
+          return stub.fetch(url, init);
+        }
+      };
+    };
+
+    const partialResponse = await aiGatewayWorker.fetch(ownerRequest(
+      '/owner/provider-model-definitions/discover', { providerConnectionId: connectionId }
+    ), env);
+    const partial = await partialResponse.json();
+    assert.equal(partialResponse.status, 207, JSON.stringify(partial));
+    assert.equal(partial.status, 'partial');
+    assert.equal(partial.retryable, true);
+    assert.equal(partial.modelDefinitions.created, 1);
+    assert.equal(partial.connectionModelAccess.created, 0);
+    assert.equal(env.AI_REGISTRY.storage.kv.list({
+      prefix: 'providerModelDefinition:v1:', limit: 10
+    }).size, 1);
+    assert.equal(env.AI_REGISTRY.storage.kv.list({
+      prefix: 'connectionModelAccess:v1:', limit: 10
+    }).size, 0);
+
+    env.AI_REGISTRY.get = originalGet;
+    const retryResponse = await aiGatewayWorker.fetch(ownerRequest(
+      '/owner/provider-model-definitions/discover', { providerConnectionId: connectionId }
+    ), env);
+    const retry = await retryResponse.json();
+    assert.equal(retryResponse.status, 200, JSON.stringify(retry));
+    assert.equal(retry.status, 'completed');
+    assert.equal(retry.connectionModelAccess.created, 1);
+    assert.equal(env.AI_REGISTRY.storage.kv.list({
+      prefix: 'connectionModelAccess:v1:', limit: 10
+    }).size, 1);
+  } finally {
+    env.AI_REGISTRY.get = originalGet;
+    globalThis.fetch = originalFetch;
+  }
+});
+
+test('AIRegistry changes lifecycle only when a provider observation explicitly supplies a lifecycle signal', async () => {
+  const binding = createRegistryBinding();
+  const original = {
+    ...modelDefinition('lifecycle-refresh-model', 'vendor/lifecycle-refresh', 'groq'),
+    modelLifecycleStatus: 'disabled',
+    lastDiscoveredAt: '2026-12-13T00:00:00.000Z'
+  };
+  const seeded = await registryInternalRequest(binding, '/registry/v1/record/put', {
+    record: original
+  });
+  assert.equal(seeded.status, 200);
+
+  const incoming = {
+    ...providerModelBatchInput('lifecycle-refresh-model', 'vendor/lifecycle-refresh'),
+    lifecycleStatusObserved: true,
+    lastDiscoveredAt: new Date().toISOString()
+  };
+  const refreshed = await registryInternalRequest(
+    binding,
+    '/registry/v1/provider-model-definitions/upsert-batch',
+    { provider: 'groq', models: [incoming] }
+  );
+  const payload = await refreshed.json();
+  assert.equal(refreshed.status, 200, JSON.stringify(payload));
+  assert.equal(
+    binding.storage.kv.get('providerModelDefinition:v1:lifecycle-refresh-model').modelLifecycleStatus,
+    'active'
+  );
 });
