@@ -261,6 +261,9 @@ export default function App() {
   const [theme,setTheme] = useState<Theme>('dark');
   const [page,setPage] = useState<Page>('home');
   const [quickActionsOpen,setQuickActionsOpen] = useState(false);
+  const quickActionsCloseRef = useRef<HTMLButtonElement|null>(null);
+  const quickActionsTriggerRef = useRef<HTMLButtonElement|null>(null);
+  const quickActionsWasOpen = useRef(false);
   const [profile,setProfile] = useState<Profile|null>(null);
   const [bootstrapError,setBootstrapError] = useState('');
   const [demoMode,setDemoMode] = useState(false);
@@ -515,10 +518,39 @@ export default function App() {
   useEffect(() => {
     if (!quickActionsOpen) return;
     const onKeyDown = (event: KeyboardEvent) => {
-      if (event.key === 'Escape') setQuickActionsOpen(false);
+      if (event.key === 'Escape') {
+        event.preventDefault();
+        setQuickActionsOpen(false);
+        return;
+      }
+      if (event.key !== 'Tab') return;
+      const dialog = document.getElementById('quick-actions-dialog');
+      const focusable = Array.from(dialog?.querySelectorAll<HTMLElement>(
+        'button:not([disabled]), a[href], input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])'
+      ) || []);
+      if (focusable.length === 0) return;
+      const first = focusable[0];
+      const last = focusable[focusable.length - 1];
+      if (event.shiftKey && document.activeElement === first) {
+        event.preventDefault();
+        last.focus();
+      } else if (!event.shiftKey && document.activeElement === last) {
+        event.preventDefault();
+        first.focus();
+      }
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
+  },[quickActionsOpen]);
+
+  useEffect(() => {
+    if (quickActionsOpen) {
+      quickActionsWasOpen.current = true;
+      quickActionsCloseRef.current?.focus();
+    } else if (quickActionsWasOpen.current) {
+      quickActionsWasOpen.current = false;
+      quickActionsTriggerRef.current?.focus();
+    }
   },[quickActionsOpen]);
 
   async function buySelectedPlan() {
@@ -1393,7 +1425,7 @@ export default function App() {
       {!pendingGate&&<>
         <footer className="bottom-nav glass">
           {nav.map(({id,icon:Icon,label})=><button key={id} className={page===id?'active':''} aria-current={page===id?'page':undefined} onClick={()=>navigate(id)}>{id==='assistant'?<span className="nav-ai-mark"><img src="/brand/rxora-mark.png" alt=""/></span>:<Icon size={19}/>}<small>{label}</small></button>)}
-          <button className={`add-nav-button ${quickActionsOpen?'active':''}`} type="button" onClick={()=>{tap();setQuickActionsOpen(open=>!open);}} aria-label={t.quickActions} aria-expanded={quickActionsOpen} aria-haspopup="dialog" aria-controls="quick-actions-dialog" title={t.quickActions}><Plus size={27}/></button>
+          <button ref={quickActionsTriggerRef} className={`add-nav-button ${quickActionsOpen?'active':''}`} type="button" onClick={()=>{tap();setQuickActionsOpen(open=>!open);}} aria-label={t.quickActions} aria-expanded={quickActionsOpen} aria-haspopup="dialog" aria-controls="quick-actions-dialog" title={t.quickActions}><Plus size={27}/></button>
         </footer>
       </>}
 
@@ -1407,7 +1439,7 @@ export default function App() {
               <h2 id="quick-actions-title">{t.quickActions}</h2>
               <p>{t.quickActionsHint}</p>
             </div>
-            <button className="icon-button" type="button" onClick={()=>setQuickActionsOpen(false)} aria-label={t.closeQuickActions}><X size={18}/></button>
+            <button ref={quickActionsCloseRef} className="icon-button" type="button" onClick={()=>setQuickActionsOpen(false)} aria-label={t.closeQuickActions}><X size={18}/></button>
           </div>
           <div className="quick-actions-grid">
             {quickActionItems.map(({id,page:targetPage,icon:Icon,title,description,tone})=><button key={id} type="button" className="quick-action-card" onClick={()=>navigate(targetPage)}>
