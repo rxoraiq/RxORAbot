@@ -41,6 +41,8 @@ type ProviderDirectoryEntry = {
 };
 type ProviderDirectorySource = { id: string; name: string; url: string; repository: string; license: string; role: string; snapshot: string };
 type ProviderConnectionSummary = { id: string; provider: AIProviderId; connectionStatus: string; hasCredential: boolean; accountContextConfigured?: boolean };
+type CloudflareModelPreviewItem = { observedId: string; name: string; description: string; sourceIdObserved: number; taskName: string; createdAt: string; tags: string[]; tagCount: number; propertyIds: string[]; propertyCount: number };
+type CloudflareModelPreviewResult = { status: 'observed' | 'partial'; provider: 'cloudflare'; paginationComplete: boolean; pagesFetched: number; totalObserved: number; previewTruncated: boolean; partialReason?: string; models: CloudflareModelPreviewItem[]; persisted: false; canonicalIdentityVerified: false; modelScopeVerified: false; entitlementOrBillingInferred: false; warning: string; providerConnectionId: string };
 type AIModelSummary = {
   id: string; provider: AIProviderId; providerLabel: string; label: string; modelId: string; costTier: 'free' | 'paid'; allowedByPolicy: boolean;
   active: boolean; isDefault: boolean; keyConfigured: boolean; cooldownUntil?: string | null; providerCooldownUntil?: string | null;
@@ -300,6 +302,7 @@ export default function App() {
   const [cloudflareApiKey,setCloudflareApiKey] = useState('');
   const [cloudflareAccountId,setCloudflareAccountId] = useState('');
   const [cloudflareConnectionId,setCloudflareConnectionId] = useState('');
+  const [cloudflarePreviewResult,setCloudflarePreviewResult] = useState<CloudflareModelPreviewResult|null>(null);
   const [providerDirectory,setProviderDirectory] = useState<ProviderDirectoryEntry[]>([]);
   const [providerDirectorySources,setProviderDirectorySources] = useState<ProviderDirectorySource[]>([]);
   const [providerDirectorySearch,setProviderDirectorySearch] = useState('');
@@ -752,6 +755,18 @@ export default function App() {
       await reloadProviderConnections();
       setAiGatewayNotice(rtl?'تم حفظ اتصال Cloudflare وتشفير المفتاح ومعرّف الحساب داخل الخادم.':'Cloudflare connection saved; the API token and account ID were encrypted by the Worker.');
     }catch(e:any){setAiGatewayError(e.message||'Could not save Cloudflare connection.');}
+    finally{setAiBusy(false);}
+  }
+  async function previewCloudflareModelCatalog(){
+    if(!isOwner||demoMode||!cloudflareConnectionId)return;
+    setAiBusy(true);setAiGatewayError('');setAiGatewayNotice('');setCloudflarePreviewResult(null);
+    try{
+      const result=await callAiGateway<CloudflareModelPreviewResult>('/owner/provider-model-definitions/preview-cloudflare',{providerConnectionId:cloudflareConnectionId});
+      setCloudflarePreviewResult(result);
+      setAiGatewayNotice(result.paginationComplete
+        ? (rtl?'اكتمل الاستعراض للكتالوج المرصود. لم تُسجّل أي نماذج أو صلاحيات.':'Cloudflare account listing completed. No models or access records were saved.')
+        : (rtl?'الاستعراض جزئي بسبب حد أمان. لم تُسجّل أي نماذج.':'Cloudflare listing is partial because a safety bound was reached. Nothing was saved.'));
+    }catch(e:any){setAiGatewayError(e.message||'Cloudflare model preview failed.');}
     finally{setAiBusy(false);}
   }
   async function syncTogetherModelCatalog(){
@@ -1327,7 +1342,7 @@ export default function App() {
                  <div style={{borderTop:'1px solid var(--border)',marginTop:14,paddingTop:14}}>
                    <b>{rtl?'ربط حساب Cloudflare Workers AI':'Cloudflare Workers AI account connection'}</b>
                    <form onSubmit={e=>{e.preventDefault();void saveCloudflareConnection();}} style={{display:'grid',gap:8,marginTop:10}}>
-                     <select value={cloudflareConnectionId} onChange={e=>setCloudflareConnectionId(e.target.value)} disabled={aiBusy}>
+                     <select value={cloudflareConnectionId} onChange={e=>{setCloudflareConnectionId(e.target.value);setCloudflarePreviewResult(null);}} disabled={aiBusy}>
                        <option value="">{rtl?'إنشاء اتصال Cloudflare جديد':'Create a new Cloudflare connection'}</option>
                        {providerConnections.filter(item=>item.provider==='cloudflare').map(item=><option key={item.id} value={item.id}>{item.id} · {item.accountContextConfigured?(rtl?'الحساب محفوظ':'Account configured'):(rtl?'الحساب غير مكتمل':'Account context missing')}</option>)}
                      </select>
@@ -1337,6 +1352,25 @@ export default function App() {
                    </form>
                    <small className="micro-note">{rtl?'يُخزّن معرّف الحساب ومفتاح API مشفّرين داخل Worker ولا يظهران في قائمة الاتصالات. هذه الخطوة تحفظ سياق الحساب فقط؛ اكتشاف النماذج يبقى معطّلاً إلى أن يُثبت مخطط استجابة Cloudflare الرسمي.':'The Worker encrypts both the account ID and API token; neither is returned in connection lists. This saves account context only. Model discovery remains disabled until Cloudflare documents or verifies the model-item response schema.'}</small>
                  </div>
+                 <div style={{display:'flex',gap:8,flexWrap:'wrap',marginTop:10}}>
+                   <button className="primary-button" type="button" disabled={aiBusy||aiGatewayStatus!=='online'||!cloudflareConnectionId||!providerConnections.some(item=>item.id===cloudflareConnectionId&&item.provider==='cloudflare'&&item.accountContextConfigured)} onClick={()=>void previewCloudflareModelCatalog()}>
+                     {aiBusy?(rtl?'جارٍ الفحص…':'Checking…'):(rtl?'استعراض نماذج الحساب (قراءة فقط)':'Preview account models (read only)')}
+                   </button>
+                 </div>
+                 {cloudflarePreviewResult&&<div className="admin-record glass" style={{display:'block',marginTop:10}} role="status" aria-live="polite">
+                   <div className="ai-model-copy">
+                     <b>{rtl?'نتيجة استعراض Cloudflare':'Cloudflare preview result'} · {cloudflarePreviewResult.totalObserved}</b>
+                     <small>{cloudflarePreviewResult.paginationComplete?(rtl?'اكتملت الصفحات بعد استلام صفحة فارغة.':'Pagination completed after a valid empty page.'):(rtl?'استعراض جزئي — '+(cloudflarePreviewResult.partialReason||'حد أمان'):'Partial enumeration — '+(cloudflarePreviewResult.partialReason||'safety bound'))} · {cloudflarePreviewResult.pagesFetched} {rtl?'صفحات':'pages'}</small>
+                     <small>{rtl?'بيانات مرصودة فقط. معرّف النموذج ونطاقه العام غير مثبتين؛ لم تُحفظ بيانات في السجل ولم تُنشأ صلاحيات أو تصنيفات تكلفة.':'Observed metadata only. Canonical model identity and provider-global scope are unverified; nothing was saved and no access or billing classification was created.'}</small>
+                   </div>
+                   <div className="admin-table" style={{marginTop:10}}>
+                     {cloudflarePreviewResult.models.map(model=><div className="admin-record" key={model.observedId}>
+                       <div className="ai-model-copy"><b>{model.name}</b><small>{model.taskName} · {new Date(model.createdAt).toLocaleDateString()}</small><small>{rtl?'Source ID المرصود (دلالته غير معتمدة): ':'Observed source ID (semantics unverified): '}{model.sourceIdObserved} · {model.tagCount} {rtl?'وسوم':'tags'} · {model.propertyCount} {rtl?'خصائص':'properties'}</small><small>{rtl?'الخصائص: ':'Properties: '}{model.propertyIds.join(', ')||'—'}</small></div>
+                     </div>)}
+                     {cloudflarePreviewResult.models.length===0&&<div className="empty-state"><b>{rtl?'لا توجد سجلات في المعاينة المحدودة':'No model entries in the preview'}</b></div>}
+                   </div>
+                   {cloudflarePreviewResult.previewTruncated&&<small className="micro-note">{rtl?'تم عرض عينة محدودة فقط من النتائج المرصودة.':'Only a bounded preview sample is displayed.'}</small>}
+                 </div>}
                  <div className="admin-table" style={{marginTop:12}}>
                    {providerDirectory.map(item=><div className="admin-record" key={item.id}>
                      <div className="ai-model-copy"><b>{item.name}</b><small>{item.integrationState==='directory_only'?(rtl?'غير مدمج بعد':'Directory only — not integrated'):item.integrationState==='chat_and_provider_catalog'?(rtl?'محادثة واكتشاف كتالوج':'Chat + provider catalog discovery'):item.integrationState==='chat_and_public_catalog'?(rtl?'محادثة وكتالوج عام':'Chat + public catalog'): (rtl?'محادثة فقط':'Chat adapter only')} · {item.compatibility}</small><small>{item.offerSummary}</small></div>

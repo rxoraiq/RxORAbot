@@ -3290,6 +3290,80 @@ test('Owner model discovery reports partial when access persistence fails and a 
   }
 });
 
+
+
+test('Owner Cloudflare Model Search preview is bounded, read-only and does not create Registry model/access records', async () => {
+  const env = makeEnv();
+  const accountId = '0123456789abcdef0123456789abcdef';
+  const apiToken = 'cloudflare-preview-owner-secret-123';
+  const created = await aiGatewayWorker.fetch(ownerRequest('/owner/provider-connections/save', {
+    provider: 'cloudflare', apiKey: apiToken, accountId
+  }), env);
+  assert.equal(created.status, 200, await created.clone().text());
+  const connectionId = (await created.json()).connection.id;
+
+  let calls = 0;
+  const originalFetch = globalThis.fetch;
+  globalThis.fetch = async (input, init) => {
+    calls += 1;
+    const url = new URL(String(input));
+    assert.equal(url.origin, 'https://api.cloudflare.com');
+    assert.equal(url.pathname, `/client/v4/accounts/${accountId}/ai/models/search`);
+    assert.equal(init.method, 'GET');
+    assert.equal(init.headers.Authorization, `Bearer ${apiToken}`);
+    assert.equal(init.redirect, 'error');
+    assert.equal(init.cache, 'no-store');
+    assert.equal(url.searchParams.get('per_page'), '100');
+    const page = Number(url.searchParams.get('page'));
+    const result = page === 1 ? [{
+      id: '550e8400-e29b-41d4-a716-446655440000',
+      source: 1,
+      name: '@cf/vendor/preview-only-model',
+      description: 'Preview metadata only.',
+      task: { id: 1, name: 'Text Generation', description: null },
+      created_at: '2026-12-10T12:00:00.000Z',
+      tags: ['text'],
+      properties: [{ property_id: 'price', value: 'must-not-be-returned' }]
+    }] : [];
+    return new Response(JSON.stringify({ success: true, errors: [], messages: [], result }), {
+      status: 200, headers: { 'Content-Type': 'application/json' }
+    });
+  };
+
+  try {
+    const denied = await aiGatewayWorker.fetch(ownerRequest(
+      '/owner/provider-model-definitions/preview-cloudflare',
+      { providerConnectionId: connectionId },
+      createInitData({ userId: 222222222 })
+    ), env);
+    assert.equal(denied.status, 403);
+    assert.equal(calls, 0);
+
+    const response = await aiGatewayWorker.fetch(ownerRequest(
+      '/owner/provider-model-definitions/preview-cloudflare', { providerConnectionId: connectionId }
+    ), env);
+    const payload = await response.json();
+    assert.equal(response.status, 200, JSON.stringify(payload));
+    assert.equal(payload.status, 'observed');
+    assert.equal(payload.paginationComplete, true);
+    assert.equal(payload.pagesFetched, 2);
+    assert.equal(payload.totalObserved, 1);
+    assert.equal(payload.persisted, false);
+    assert.equal(payload.canonicalIdentityVerified, false);
+    assert.equal(payload.modelScopeVerified, false);
+    assert.equal(payload.models[0].name, '@cf/vendor/preview-only-model');
+    assert.deepEqual(payload.models[0].propertyIds, ['price']);
+    assert.equal(JSON.stringify(payload).includes(apiToken), false);
+    assert.equal(JSON.stringify(payload).includes(accountId), false);
+    assert.equal(JSON.stringify(payload).includes('must-not-be-returned'), false);
+    assert.equal(env.AI_REGISTRY.storage.kv.list({ prefix: 'providerModelDefinition:v1:', limit: 10 }).size, 0);
+    assert.equal(env.AI_REGISTRY.storage.kv.list({ prefix: 'connectionModelAccess:v1:', limit: 10 }).size, 0);
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
+
 test('AIRegistry changes lifecycle only when a provider observation explicitly supplies a lifecycle signal', async () => {
   const binding = createRegistryBinding();
   const original = {
