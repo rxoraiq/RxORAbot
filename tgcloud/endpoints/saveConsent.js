@@ -1,5 +1,6 @@
 import { db, EndpointError } from 'sdk';
-import { consents } from '../schema.js';
+import { and, eq } from 'sdk/db';
+import { consents, reminders } from '../schema.js';
 import { POLICY_VERSION } from '../lib/consent.js';
 
 const ALLOWED = new Set([
@@ -11,7 +12,11 @@ const ALLOWED = new Set([
 ]);
 
 export default async function (input, ctx) {
-  const tgId = Number(ctx.initData.user.id);
+  const user = ctx?.initData?.user;
+  const tgId = Number(user?.id);
+  if (!Number.isSafeInteger(tgId) || tgId <= 0) {
+    throw new EndpointError('A verified Telegram session is required.', { code: 'UNAUTHORIZED' });
+  }
   const consentType = String(input?.consentType || '');
   const granted = input?.granted === true;
 
@@ -31,6 +36,18 @@ export default async function (input, ctx) {
     policyVersion: POLICY_VERSION,
     granted
   }).run();
+
+  // Withdrawal prevents any not-yet-claimed reminder from being delivered.
+  // The dispatcher independently rechecks consent after claiming and before Telegram I/O.
+  if (consentType === 'health_data_processing' && !granted) {
+    await db.update(reminders)
+      .set({ status: 'cancelled', sendingAt: 0 })
+      .where(and(
+        eq(reminders.tgId, tgId),
+        eq(reminders.status, 'pending')
+      ))
+      .run();
+  }
 
   return { ok: true, consentType, granted, policyVersion: POLICY_VERSION };
 }

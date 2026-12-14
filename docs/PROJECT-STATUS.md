@@ -32,3 +32,12 @@
 
 ## Validation notes
 The working copy is being checked for JavaScript syntax, TypeScript/TSX transpilation, JSON validity, stale support handles and unexpected schema changes. A full Vite build cannot be claimed until dependencies are available and `npm run build` succeeds. The update has not been live-tested in the user's Telegram client from this workspace.
+
+
+## Phase 3.13.27 reviewed workspace update (14 December 2026)
+- Reminder organizer UI is connected to list/create/cancel endpoints. Reminder titles should remain short and non-sensitive; do not enter patient identifiers or detailed clinical information.
+- Health-data processing consent for reminder entries is separate, optional and revocable. The latest consent record controls access; withdrawal cancels pending reminders and the dispatcher rechecks consent before Telegram I/O.
+- The reminder organizer stores personal entries only. Scheduled Telegram delivery remains disabled; no user should rely on RxORA for medication alerts.
+- No schema changes are included. No migration, push, deployment, webhook update or scheduler activation has been performed.
+- Terms/Privacy acknowledgement version is `2026-12-14-v1`; existing users must review and acknowledge the updated documents.
+- Workspace tests passed (327/327) and deployed JavaScript syntax checks passed. Vite build/TypeScript validation remains pending because dependency installation could not be completed in this environment.

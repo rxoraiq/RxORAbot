@@ -316,3 +316,17 @@ test('invalid lease configuration is rejected', async () => {
     /at least 60 seconds/
   );
 });
+
+
+test('a reminder claimed after consent withdrawal is cancelled without Telegram delivery', async () => {
+  const { db, rows } = createDb([{ id: 7, status: 'pending', dueAt: 4000, tgId: 123 }]);
+  let sends = 0;
+  const result = await dispatchDueReminders(dependencies(db, {
+    api: { async sendMessage() { sends += 1; } },
+    now: 5000,
+    hasGranted: async () => false
+  }));
+  assert.equal(sends, 0);
+  assert.equal(rows[0].status, 'cancelled');
+  assert.equal(result.sent, 0);
+});

@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useId, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useId, useMemo, useRef, useState, type FormEvent } from 'react';
 import { createPortal } from 'react-dom';
 import {
   Activity, AlertTriangle, ArrowLeft, ArrowRight, ArrowUpRight, BadgeCheck,
@@ -9,6 +9,7 @@ import {
   ShieldCheck, Sparkles, Sun, Upload, UserRound, X, Zap, Bot, RotateCcw,
   Copy, Trash2, ExternalLink, Smartphone, Stethoscope, FilePlus2, Maximize2
 } from 'lucide-react';
+import { getInitialPage } from './reminder-route.js';
 import { callEndpoint } from './serverless';
 import { checkAiGatewayHealth, callAiGateway, callAiChat, revokeAiChatConsent, AI_CHAT_PRIVACY_POLICY_VERSION } from './aiGateway';
 import { isLocalPreviewRuntime, telegramApp } from './telegram';
@@ -83,6 +84,7 @@ type AdminRecords = {
 type EmojiAsset = {id:number;customEmojiId:string;fallbackEmoji:string;label:string;stickerSetName:string|null;active:boolean;createdAt:number};
 type FilePreview = { file: File; url: string; id: string };
 type AIChatMessage = { role: 'user' | 'assistant'; content: string; modelId?: string; fallbackUsed?: boolean };
+type ReminderRecord = { id:number; label:string; dueAt:number; timezone:string; status:'pending'|'sending'|'sent'|'cancelled'|'delivery_unknown'|string };
 
 const copy = {
   en: {
@@ -95,7 +97,7 @@ const copy = {
     privacyCheck:'I have read the Privacy Notice.', continue:'Continue', privacy:'Privacy', terms:'Terms', safety:'Medical safety',
     scanCopy:'Choose a prescription image or PDF to preview it on this device. Secure upload, OCR, storage and medication matching are not connected yet. Do not send real patient records until the secure workflow is released.',
     drugCopy:'A licensed medication reference provider has not been connected. Drug interaction checks, alternatives, contraindications and live prices are therefore unavailable.',
-    reminderCopy:'Reminder delivery is not active. Do not rely on RxORA for time-critical medication alerts.',
+    reminderCopy:'Organize your own reminders. Automatic Telegram delivery is currently disabled; RxORA is not a reliable or emergency medication alert service.',
     disabled:'Not connected yet', profileTitle:'Account & preferences', support:'Contact support',
     legalTitle:'Legal & safety center', legalHint:'Review the documents before you use paid or health-related features.',
     premiumTitle:'Choose your RxORA access', premiumHint:'Select a duration and review the price, availability and plan terms before continuing with Telegram Stars.',
@@ -148,7 +150,7 @@ const copy = {
     fullscreenFailed:'Telegram could not enter fullscreen. You can continue using the app normally.', filesMaxCount:'You can select up to 10 files.', duplicateFiles:'Duplicate files were skipped.', fileTypeUnsupported:'Only JPG, PNG, WEBP and PDF files are supported.',
     account:'Telegram account', openTelegram:'Open Telegram support', openWhatsapp:'WhatsApp support',
     copyCode:'Copy', fileLimit:'Select images or PDF documents. Review each file before any future upload.',
-    reminderStatus:'Reminder delivery is not configured yet.', uploadSecure:'Secure upload is being prepared.', noPlans:'No plans are configured yet.',
+    reminderStatus:'Automatic delivery is disabled. Your saved entries are an organizer only.', reminderLabel:'Reminder title', reminderLabelHint:'Use a short, non-sensitive title. Do not enter patient identifiers or detailed medical information.', reminderDate:'Date and time', reminderCreate:'Save reminder', reminderRefresh:'Refresh', reminderLoading:'Loading reminders…', reminderEmpty:'No reminders saved yet.', reminderConsentTitle:'Optional health-data processing consent', reminderConsentCopy:'To save reminder entries, RxORA needs your explicit consent to process this health-related information. You can withdraw consent here. Avoid entering patient identifiers or sensitive clinical details.', reminderConsentRequired:'Grant the optional consent above before saving reminders.', reminderSaved:'Reminder saved to your organizer.', reminderCancelled:'Reminder cancelled.', reminderCancel:'Cancel', reminderPending:'Scheduled · delivery disabled', reminderSending:'Sending state', reminderSent:'Sent', reminderUnknown:'Delivery outcome unknown — do not assume it was delivered.', reminderCancelledStatus:'Cancelled', reminderTimezone:'Times use your device time zone', reminderInvalidDate:'Choose a valid future date and time.', reminderNoDelivery:'No Telegram alert will be sent while scheduled delivery remains disabled.', uploadSecure:'Secure upload is being prepared.', noPlans:'No plans are configured yet.',
   },
   ar: {
     appTag:'افهم كل وصفة طبية.', hello:'وضوح أكثر لفهم كل وصفة.',
@@ -160,7 +162,7 @@ const copy = {
     privacyCheck:'قرأت إشعار الخصوصية.', continue:'متابعة', privacy:'الخصوصية', terms:'الشروط', safety:'السلامة الطبية',
     scanCopy:'اختاري صورة وصفة أو ملف PDF لمعاينته على هذا الجهاز. الرفع الآمن وOCR والتخزين ومطابقة الأدوية غير مرتبطة بعد. لا ترسلي سجلات مرضى حقيقية قبل إطلاق المسار الآمن.',
     drugCopy:'لم يتم ربط مصدر دوائي مرخّص بعد؛ لذلك فحص التداخلات والبدائل وموانع الاستعمال والأسعار المباشرة غير متاحة حالياً.',
-    reminderCopy:'إرسال التذكيرات غير مفعّل. لا تعتمدي على RxORA للتنبيهات الدوائية الحرجة زمنياً.',
+    reminderCopy:'نظّمي مواعيدك هنا. الإرسال التلقائي عبر Telegram معطّل حالياً؛ لا تعتمدي على RxORA كمنبّه دوائي مضمون أو لحالات الطوارئ.',
     disabled:'غير مرتبط حالياً', profileTitle:'الحساب والتفضيلات', support:'التواصل مع الدعم',
     legalTitle:'مركز الشروط والسلامة', legalHint:'راجعي الوثائق قبل استخدام الميزات المدفوعة أو الصحية.',
     premiumTitle:'اختاري اشتراك RxORA المناسب', premiumHint:'اختاري مدة الاشتراك وراجعي السعر والتوفر وشروط الخطة قبل المتابعة باستخدام Telegram Stars.',
@@ -213,7 +215,7 @@ const copy = {
     fullscreenFailed:'تعذر على Telegram تفعيل ملء الشاشة. يمكنك متابعة استخدام التطبيق بصورة طبيعية.', filesMaxCount:'يمكن اختيار 10 ملفات كحد أقصى.', duplicateFiles:'تم تجاهل الملفات المكررة.', fileTypeUnsupported:'الأنواع المدعومة فقط JPG وPNG وWEBP وPDF.',
     account:'حساب Telegram', openTelegram:'الدعم عبر Telegram', openWhatsapp:'الدعم عبر WhatsApp',
     copyCode:'نسخ', fileLimit:'اختاري صوراً أو ملفات PDF. راجعي كل ملف قبل أي رفع مستقبلي.',
-    reminderStatus:'لم يتم إعداد إرسال التذكيرات بعد.', uploadSecure:'يجري إعداد الرفع الآمن.', noPlans:'لا توجد خطط مهيأة بعد.',
+    reminderStatus:'الإرسال التلقائي معطّل. المواعيد المحفوظة منظّم شخصي فقط.', reminderLabel:'عنوان التذكير', reminderLabelHint:'اكتبي عنواناً مختصراً وغير حساس. لا تدخلي أسماء المرضى أو تفاصيلهم الطبية.', reminderDate:'التاريخ والوقت', reminderCreate:'حفظ التذكير', reminderRefresh:'تحديث', reminderLoading:'جارٍ تحميل التذكيرات…', reminderEmpty:'لا توجد تذكيرات محفوظة بعد.', reminderConsentTitle:'موافقة اختيارية على معالجة البيانات الصحية', reminderConsentCopy:'لحفظ التذكيرات، نحتاج موافقتك الصريحة على معالجة هذه المعلومات الصحية. يمكنك سحب الموافقة من هنا. تجنبي إدخال بيانات تعريف المرضى أو التفاصيل السريرية الحساسة.', reminderConsentRequired:'امنحي الموافقة الاختيارية أعلاه قبل حفظ التذكيرات.', reminderSaved:'تم حفظ التذكير في المنظّم.', reminderCancelled:'تم إلغاء التذكير.', reminderCancel:'إلغاء', reminderPending:'مجدول · الإرسال معطّل', reminderSending:'قيد الإرسال', reminderSent:'تم الإرسال', reminderUnknown:'نتيجة الإرسال غير مؤكدة — لا تفترضي أنه وصل.', reminderCancelledStatus:'ملغى', reminderTimezone:'الأوقات حسب المنطقة الزمنية لجهازك', reminderInvalidDate:'اختاري تاريخاً ووقتاً مستقبليين صحيحين.', reminderNoDelivery:'لن يُرسل تنبيه Telegram ما دام الإرسال المجدول معطّلاً.', uploadSecure:'يجري إعداد الرفع الآمن.', noPlans:'لا توجد خطط مهيأة بعد.',
   }
 };
 
@@ -228,6 +230,21 @@ function formatDate(unix:number, lang:Lang, timezone?:string) {
 function getDeviceTimeZone() {
   try { return Intl.DateTimeFormat().resolvedOptions().timeZone || 'UTC'; }
   catch { return 'UTC'; }
+}
+
+function toLocalDateTimeInput(timestamp:number) {
+  const date = new Date(timestamp);
+  return new Date(date.getTime() - date.getTimezoneOffset() * 60000).toISOString().slice(0,16);
+}
+
+function formatReminderDateTime(unix:number, timezone:string, lang:Lang) {
+  const date = new Date(unix * 1000);
+  if (!Number.isFinite(date.getTime())) return lang === 'ar' ? 'تاريخ غير صالح' : 'Invalid date';
+  try {
+    return new Intl.DateTimeFormat(lang === 'ar' ? 'ar' : 'en', {dateStyle:'medium',timeStyle:'short',timeZone:timezone || 'UTC'}).format(date);
+  } catch {
+    return new Intl.DateTimeFormat(lang === 'ar' ? 'ar' : 'en', {dateStyle:'medium',timeStyle:'short',timeZone:'UTC'}).format(date);
+  }
 }
 function planName(plan:Plan, lang:Lang) { return lang === 'ar' ? plan.nameAr : plan.nameEn; }
 
@@ -257,7 +274,7 @@ function createLocalPreviewBilling(): Billing {
 export default function App() {
   const [lang,setLang] = useState<Lang>('en');
   const [theme,setTheme] = useState<Theme>('dark');
-  const [page,setPage] = useState<Page>('home');
+  const [page,setPage] = useState<Page>(() => getInitialPage(window.location.search));
   const [profile,setProfile] = useState<Profile|null>(null);
   const [bootstrapError,setBootstrapError] = useState('');
   const [demoMode,setDemoMode] = useState(false);
@@ -319,6 +336,13 @@ export default function App() {
   const [selectedFiles,setSelectedFiles] = useState<File[]>([]);
   const [filePreviews,setFilePreviews] = useState<FilePreview[]>([]);
   const [calculationHistory,setCalculationHistory] = useState<CalculationHistoryEntry[]>([]);
+  const [reminders,setReminders] = useState<ReminderRecord[]>([]);
+  const [reminderLabel,setReminderLabel] = useState('');
+  const [reminderDateTime,setReminderDateTime] = useState('');
+  const [remindersLoading,setRemindersLoading] = useState(false);
+  const [reminderSaving,setReminderSaving] = useState(false);
+  const [reminderActionId,setReminderActionId] = useState<number|null>(null);
+  const [reminderConsentBusy,setReminderConsentBusy] = useState(false);
   const imagePickerRef=useRef<HTMLInputElement>(null);
   const cameraPickerRef=useRef<HTMLInputElement>(null);
   const bootstrapStarted=useRef(false);
@@ -490,6 +514,17 @@ export default function App() {
   },[tg,lang]);
 
   useEffect(() => {
+    if (page !== 'schedule' || localPreviewRuntime) return;
+    let active = true;
+    setRemindersLoading(true);
+    callEndpoint<ReminderRecord[]>('listReminders')
+      .then(items => { if (active) setReminders(Array.isArray(items) ? items : []); })
+      .catch((e:any) => { if (active) setError(e?.message || t.error); })
+      .finally(() => { if (active) setRemindersLoading(false); });
+    return () => { active = false; };
+  }, [page, localPreviewRuntime]);
+
+  useEffect(() => {
     const next=selectedFiles.map((file,index)=>({file,url:URL.createObjectURL(file),id:`${file.name}-${file.lastModified}-${index}`}));
     setFilePreviews(next);
     return ()=>next.forEach(item=>URL.revokeObjectURL(item.url));
@@ -542,6 +577,82 @@ export default function App() {
 
   function tap(){tg?.HapticFeedback?.selectionChanged();}
   function navigate(next:Page){tap();setPage(next);setError('');setNotice('');}
+  async function refreshReminders() {
+    if (localPreviewRuntime) { setReminders([]); return; }
+    setRemindersLoading(true);
+    try {
+      const items = await callEndpoint<ReminderRecord[]>('listReminders');
+      setReminders(Array.isArray(items) ? items : []);
+    } catch (e:any) {
+      setError(e?.message || t.error);
+    } finally {
+      setRemindersLoading(false);
+    }
+  }
+  async function updateReminderConsent(granted:boolean) {
+    if (localPreviewRuntime || !profile) return;
+    setError('');
+    setReminderConsentBusy(true);
+    try {
+      await callEndpoint('saveConsent', {
+        consentType:'health_data_processing',
+        granted,
+        policyVersion:profile.policyVersion
+      });
+      setProfile(current => current ? {...current,healthProcessingGranted:granted} : current);
+      setNotice(lang === 'ar'
+        ? (granted ? 'تم تسجيل موافقتك الاختيارية.' : 'تم سحب موافقتك. لن تتمكني من حفظ تذكيرات جديدة.')
+        : (granted ? 'Your optional consent has been recorded.' : 'Your consent has been withdrawn. New reminders can no longer be saved.'));
+    } catch (e:any) {
+      setError(e?.message || t.error);
+    } finally {
+      setReminderConsentBusy(false);
+    }
+  }
+  async function createReminder(event:FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    if (localPreviewRuntime) { setError(lang === 'ar' ? 'الحفظ غير متاح في المعاينة المحلية.' : 'Saving is unavailable in local preview.'); return; }
+    if (!profile?.healthProcessingGranted) { setError(t.reminderConsentRequired); return; }
+    const label = reminderLabel.trim();
+    const dueAt = Math.floor(new Date(reminderDateTime).getTime() / 1000);
+    const now = Math.floor(Date.now() / 1000);
+    if (!label || label.length > 120 || !Number.isSafeInteger(dueAt) || dueAt <= now || dueAt > now + 90 * 86400) {
+      setError(t.reminderInvalidDate);
+      return;
+    }
+    setError('');
+    setReminderSaving(true);
+    try {
+      await callEndpoint<{ok:boolean;reminderId:number}>('createReminder', {
+        label,
+        dueAt,
+        timezone:deviceTimeZone
+      });
+      setReminderLabel('');
+      setReminderDateTime('');
+      setNotice(t.reminderSaved);
+      await refreshReminders();
+    } catch (e:any) {
+      setError(e?.message || t.error);
+    } finally {
+      setReminderSaving(false);
+    }
+  }
+  async function cancelReminder(id:number) {
+    if (localPreviewRuntime || !Number.isSafeInteger(id) || id <= 0) return;
+    setError('');
+    setReminderActionId(id);
+    try {
+      await callEndpoint('cancelMyReminder',{id});
+      setReminders(current => current.map(item => item.id === id ? {...item,status:'cancelled'} : item));
+      setNotice(t.reminderCancelled);
+    } catch (e:any) {
+      setError(e?.message || t.error);
+      await refreshReminders();
+    } finally {
+      setReminderActionId(null);
+    }
+  }
   function toggleTelegramFullscreen(){
     if(!tg?.isVersionAtLeast?.('8.0') || (!tg.requestFullscreen && !tg.exitFullscreen)){setNotice(t.fullscreenUnsupported);return;}
     if(isTelegramFullscreen){tg.exitFullscreen?.();}else{tg.requestFullscreen?.();}
@@ -652,9 +763,9 @@ export default function App() {
     let cursor:string|null=null;
     let pages=0;
     do{
-      const page=await callAiGateway<{connections:ProviderConnectionSummary[];nextCursor:string|null}>('/owner/provider-connections/list',{limit:100,cursor});
-      if(Array.isArray(page.connections))connections.push(...page.connections);
-      cursor=page.nextCursor||null;
+      const connectionPage: {connections:ProviderConnectionSummary[];nextCursor:string|null} = await callAiGateway<{connections:ProviderConnectionSummary[];nextCursor:string|null}>('/owner/provider-connections/list',{limit:100,cursor});
+      if(Array.isArray(connectionPage.connections))connections.push(...connectionPage.connections);
+      cursor=connectionPage.nextCursor||null;
       pages+=1;
       if(cursor&&pages>=50)throw new Error('provider_connection_page_limit_reached');
     }while(cursor);
@@ -1075,7 +1186,29 @@ export default function App() {
             <div className="notification-footnote"><ShieldCheck size={16}/><span>{t.notificationsNoSamples}</span></div>
           </section>}
 
-          {page==='schedule'&&<section className="content-panel glass"><div className="eyebrow"><Clock3 size={14}/> MEDICATION ORGANIZER</div><h1>{t.reminders}</h1><p>{t.reminderCopy}</p><div className="disabled-feature"><Bell size={34}/><b>{t.disabled}</b><small>{t.reminderStatus}</small></div></section>}
+          {page==='schedule'&&<section className="content-panel glass reminder-panel">
+            <div className="notification-heading">
+              <div><div className="eyebrow"><Clock3 size={14}/> MEDICATION ORGANIZER</div><h1>{t.reminders}</h1><p>{t.reminderCopy}</p></div>
+              <button className="secondary-button" type="button" onClick={()=>void refreshReminders()} disabled={remindersLoading || localPreviewRuntime}><RotateCcw size={15}/>{t.reminderRefresh}</button>
+            </div>
+            <div className="notice-box warning"><ShieldAlert size={17}/><span>{t.reminderNoDelivery} {t.reminderStatus}</span></div>
+            {localPreviewRuntime ? <div className="empty-state"><Bell size={27}/><b>{t.disabled}</b><small>{rtl?'لا تتصل المعاينة المحلية بحساب حقيقي أو بالخادم.':'Local preview does not connect to a real account or server.'}</small></div> : <>
+              <div className="reminder-consent glass">
+                <label className="reminder-consent-toggle"><input type="checkbox" checked={Boolean(profile?.healthProcessingGranted)} disabled={reminderConsentBusy} onChange={event=>void updateReminderConsent(event.target.checked)}/><span><b>{t.reminderConsentTitle}</b><small>{t.reminderConsentCopy}</small></span></label>
+              </div>
+              {profile?.healthProcessingGranted ? <form className="reminder-form" onSubmit={createReminder}>
+                <label>{t.reminderLabel}<input type="text" value={reminderLabel} onChange={event=>setReminderLabel(event.target.value)} maxLength={120} required autoComplete="off" placeholder={rtl?'مثال: تذكير شخصي':'Example: Personal reminder'}/></label>
+                <label>{t.reminderDate}<input type="datetime-local" value={reminderDateTime} onChange={event=>setReminderDateTime(event.target.value)} required min={toLocalDateTimeInput(Date.now()+60000)} max={toLocalDateTimeInput(Date.now()+90*86400000)}/><small>{t.reminderTimezone} · {deviceTimeZone}</small></label>
+                <p className="micro-note">{t.reminderLabelHint}</p>
+                <button className="primary-button full" type="submit" disabled={reminderSaving || !reminderLabel.trim() || !reminderDateTime}>{reminderSaving?<RotateCcw size={16}/>:<Plus size={16}/>} {reminderSaving?t.loading:t.reminderCreate}</button>
+              </form> : <p className="micro-note reminder-consent-required">{t.reminderConsentRequired}</p>}
+              <div className="upload-list-head reminder-list-head"><h3>{t.reminders}</h3><span>{reminders.length}</span></div>
+              {remindersLoading ? <div className="empty-state"><RotateCcw size={23}/><b>{t.reminderLoading}</b></div> : reminders.length===0 ? <div className="empty-state"><Bell size={27}/><b>{t.reminderEmpty}</b></div> : <div className="reminder-list">{reminders.map(item=>{
+                const statusLabel = item.status==='pending'?t.reminderPending:item.status==='sending'?t.reminderSending:item.status==='sent'?t.reminderSent:item.status==='cancelled'?t.reminderCancelledStatus:item.status==='delivery_unknown'?t.reminderUnknown:item.status;
+                return <article className="reminder-item glass" key={item.id}><div className="reminder-item-copy"><b>{item.label}</b><time dateTime={Number.isFinite(new Date(item.dueAt*1000).getTime()) ? new Date(item.dueAt*1000).toISOString() : undefined}>{formatReminderDateTime(item.dueAt,item.timezone||deviceTimeZone,lang)}</time><small>{statusLabel} · {item.timezone}</small></div>{item.status==='pending'&&<button className="danger-small" type="button" onClick={()=>void cancelReminder(item.id)} disabled={reminderActionId===item.id}>{reminderActionId===item.id?<RotateCcw size={14}/>:<Trash2 size={14}/>} {t.reminderCancel}</button>}</article>;
+              })}</div>}
+            </>}
+          </section>}
 
           {page==='settings'&&<section className="content-panel glass settings-panel">
             <div className="eyebrow"><Settings2 size={14}/> RXORA SETTINGS</div>

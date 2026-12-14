@@ -20,6 +20,17 @@ async function markDeliveryUnknown({
     .run();
 }
 
+async function cancelClaimedReminder({ db, reminders, and, eq }, reminderId) {
+  return db.update(reminders)
+    .set({ status: 'cancelled', sendingAt: 0 })
+    .where(and(
+      eq(reminders.id, reminderId),
+      eq(reminders.status, 'sending')
+    ))
+    .returning({ id: reminders.id })
+    .run();
+}
+
 export async function recoverStaleSendingReminders({
   db,
   reminders,
@@ -82,7 +93,8 @@ export async function dispatchDueReminders({
   eq,
   lte,
   now = Math.floor(Date.now() / 1000),
-  leaseSeconds = DEFAULT_REMINDER_LEASE_SECONDS
+  leaseSeconds = DEFAULT_REMINDER_LEASE_SECONDS,
+  hasGranted
 }) {
   // Recover interrupted attempts first. Never resend them automatically.
   const recovered = await recoverStaleSendingReminders({
@@ -108,6 +120,12 @@ export async function dispatchDueReminders({
     );
 
     if (!claimed) continue;
+
+    // Consent is rechecked after the atomic claim and before Telegram I/O.
+    if (typeof hasGranted === 'function' && !(await hasGranted(reminder.tgId, 'health_data_processing'))) {
+      await cancelClaimedReminder({ db, reminders, and, eq }, reminder.id);
+      continue;
+    }
 
     // Keep the Telegram call separate from DB finalization.
     // A DB error after Telegram accepted the message must NOT be
