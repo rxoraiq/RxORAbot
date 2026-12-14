@@ -112,6 +112,7 @@ function dependencies(db, extra = {}) {
     db,
     reminders: schema,
     ...operators,
+    hasGranted: async () => true,
     now: 5000,
     ...extra
   };
@@ -329,4 +330,65 @@ test('a reminder claimed after consent withdrawal is cancelled without Telegram 
   assert.equal(sends, 0);
   assert.equal(rows[0].status, 'cancelled');
   assert.equal(result.sent, 0);
+});
+
+test('dispatcher refuses to run without a consent verifier', async () => {
+  const { db, rows } = createDb([{
+    id: 8,
+    status: 'pending',
+    dueAt: 4000,
+    tgId: 123
+  }]);
+
+  let sends = 0;
+  const deps = dependencies(db, {
+    api: { async sendMessage() { sends += 1; } }
+  });
+  delete deps.hasGranted;
+
+  await assert.rejects(
+    dispatchDueReminders(deps),
+    /consent verifier is required/i
+  );
+
+  assert.equal(rows[0].status, 'pending');
+  assert.equal(sends, 0);
+});
+
+test('consent lookup failure prevents Telegram delivery and stale claim is quarantined', async () => {
+  const { db, rows } = createDb([{
+    id: 9,
+    status: 'pending',
+    dueAt: 4000,
+    tgId: 123
+  }]);
+
+  let sends = 0;
+  const api = {
+    async sendMessage() { sends += 1; }
+  };
+
+  await assert.rejects(
+    dispatchDueReminders(dependencies(db, {
+      api,
+      now: 5000,
+      hasGranted: async () => {
+        throw new Error('consent store unavailable');
+      }
+    })),
+    /consent store unavailable/
+  );
+
+  assert.equal(sends, 0);
+  assert.equal(rows[0].status, 'sending');
+
+  const recovery = await dispatchDueReminders(dependencies(db, {
+    api,
+    now: 6000,
+    leaseSeconds: 900
+  }));
+
+  assert.equal(recovery.recovered, 1);
+  assert.equal(rows[0].status, 'delivery_unknown');
+  assert.equal(sends, 0);
 });

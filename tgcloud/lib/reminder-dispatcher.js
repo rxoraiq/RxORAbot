@@ -96,6 +96,10 @@ export async function dispatchDueReminders({
   leaseSeconds = DEFAULT_REMINDER_LEASE_SECONDS,
   hasGranted
 }) {
+  if (typeof hasGranted !== 'function') {
+    throw new TypeError('A consent verifier is required to dispatch reminders.');
+  }
+
   // Recover interrupted attempts first. Never resend them automatically.
   const recovered = await recoverStaleSendingReminders({
     db, reminders, and, eq, lte, now, leaseSeconds
@@ -122,7 +126,11 @@ export async function dispatchDueReminders({
     if (!claimed) continue;
 
     // Consent is rechecked after the atomic claim and before Telegram I/O.
-    if (typeof hasGranted === 'function' && !(await hasGranted(reminder.tgId, 'health_data_processing'))) {
+    const consentGranted = await hasGranted(
+      reminder.tgId,
+      'health_data_processing'
+    );
+    if (consentGranted !== true) {
       await cancelClaimedReminder({ db, reminders, and, eq }, reminder.id);
       continue;
     }
