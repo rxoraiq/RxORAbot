@@ -1,5 +1,12 @@
 # RxORA project status — V2.3.1 Phase 1
 
+## Current production confirmation — 2026-12-14
+- The user-confirmed TgCloud deployment completed successfully at local revision 14 for app `app9244204074`.
+- `npx tgcloud status` reported the webhook in sync, zero pending/running tasks, and 19 static files up to date; `npx tgcloud diff` reported no changes.
+- The user-confirmed root test suite passed 320/320 tests after deployment; the working tree was clean and synchronized with `origin/main`.
+- This release includes merged PRs #39, #40, #41 and #45. It does not include reminder PRs #42–#44, any database migration, or reminder scheduler activation. `rxora-reminder-sweep` remains disabled.
+- This confirmation supersedes earlier historical statements below that described V2.3.1 as not yet deployed. It does not claim that OCR, licensed medication data, clinical decision support, or reminder delivery is production-ready.
+
 ## Confirmed existing deployment
 - Bot: `@RxORAgent`.
 - Mini App: `https://app9244204074.tgcloud.ai/`.

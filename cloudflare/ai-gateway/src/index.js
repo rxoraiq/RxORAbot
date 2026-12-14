@@ -31,6 +31,7 @@ import {
 } from './provider-identity.js';
 
 import { fetchProviderModelCatalog } from './provider-model-discovery.js';
+import { fetchCloudflareModelSearchPreview } from './cloudflare-model-search-preview.js';
 import { listProviderDirectory } from './provider-directory.js';
 import { fetchOpenRouterPublicModelCatalog } from './openrouter-public-catalog.js';
 
@@ -1050,12 +1051,56 @@ function publicProviderModelDefinition(record) {
 
 function safeProviderModelDiscoveryError(error) {
   const message = String(error?.message || '');
-  return /^(?:registry|provider_model|openrouter_catalog|provider_directory|provider_connection|vault|encrypted_key)_[a-z0-9_]+$/.test(message)
+  return /^(?:registry|provider_model|cloudflare_model_search|openrouter_catalog|provider_directory|provider_connection|vault|encrypted_key)_[a-z0-9_]+$/.test(message)
     ? message
     : 'provider_model_discovery_failed';
 }
 
 async function handleOwnerProviderModelDefinitionRoute(path, body, env) {
+  if (path === '/owner/provider-model-definitions/preview-cloudflare') {
+    assertProviderConnectionBody(body, ['providerConnectionId']);
+    if (typeof body.providerConnectionId !== 'string' ||
+        !PROVIDER_CONNECTION_ID.test(body.providerConnectionId)) {
+      throw new Error('provider_connection_id_invalid');
+    }
+    const connection = await readProviderConnection(env, body.providerConnectionId);
+    if (!connection) return jsonResponse(404, { error: 'provider_connection_not_found' });
+    if (connection.provider !== 'cloudflare') {
+      return jsonResponse(400, { error: 'provider_connection_provider_mismatch' });
+    }
+    if (!env.VAULT_ENCRYPTION_KEY) throw new Error('vault_encryption_key_not_configured');
+    if (!connection.encryptedCredential) throw new Error('encrypted_key_format_invalid');
+    if (connection.providerContext?.kind !== 'cloudflare_account' ||
+        !connection.providerContext.encryptedAccountId) {
+      return jsonResponse(409, { error: 'provider_account_context_missing' });
+    }
+    try {
+      const [apiToken, accountId] = await Promise.all([
+        decryptApiKey(connection.encryptedCredential, env.VAULT_ENCRYPTION_KEY),
+        decryptApiKey(connection.providerContext.encryptedAccountId, env.VAULT_ENCRYPTION_KEY)
+      ]);
+      if (!/^[a-f0-9]{32}$/i.test(accountId)) throw new Error('cloudflare_model_search_account_context_invalid');
+      const remaining = PROVIDER_MODEL_DISCOVERY_RUN_BUDGET_MS;
+      const signal = typeof AbortSignal !== 'undefined' && typeof AbortSignal.timeout === 'function'
+        ? AbortSignal.timeout(Math.min(25_000, remaining))
+        : undefined;
+      const preview = await fetchCloudflareModelSearchPreview({
+        accountId,
+        apiToken,
+        signal,
+        maxDurationMs: Math.min(25_000, remaining)
+      });
+      return jsonResponse(200, {
+        ...preview,
+        providerConnectionId: connection.id,
+        warning: 'Observed account metadata only. Canonical model identity and provider-global scope are unverified. No Registry, access, billing, entitlement, quota, test, activation, default, or routing records were written.'
+      });
+    } catch (error) {
+      const code = safeProviderModelDiscoveryError(error);
+      return jsonResponse(502, { error: code });
+    }
+  }
+
   if (path === '/owner/provider-model-definitions/sync-openrouter-catalog') {
     assertProviderConnectionBody(body, ['providerConnectionId']);
     if (typeof body.providerConnectionId !== 'string' || !PROVIDER_CONNECTION_ID.test(body.providerConnectionId)) {
@@ -2742,7 +2787,7 @@ export default {
         'gateway_auth_not_configured', 'owner_access_denied', 'telegram_init_data_missing_or_invalid',
         'provider_connection_input_invalid', 'provider_account_context_not_supported', 'provider_account_id_invalid', 'provider_account_id_required', 'provider_model_definition_page_limit_invalid', 'provider_model_definition_cursor_invalid', 'provider_connection_id_invalid', 'provider_connection_page_limit_invalid',
         'provider_connection_cursor_invalid', 'provider_connection_not_found', 'provider_connection_provider_immutable',
-        'provider_connection_storage_unavailable', 'provider_principal_page_limit_invalid', 'provider_principal_cursor_invalid',
+        'provider_connection_storage_unavailable', 'provider_account_context_missing', 'provider_principal_page_limit_invalid', 'provider_principal_cursor_invalid',
         'provider_principal_input_invalid', 'provider_principal_id_invalid', 'provider_principal_scope_invalid', 'provider_principal_identifier_invalid',
         'provider_principal_verification_ack_required', 'provider_principal_not_found', 'provider_principal_provider_mismatch',
         'provider_principal_not_verified', 'provider_principal_link_timestamp_invalid', 'provider_connection_write_conflict',

@@ -1,6 +1,8 @@
 # RxORA AI — V2.3.1 Phase 1 Stability & UX Update
 
 **Brand line:** Understand Every Prescription.
+**Current production confirmation (2026-12-14):** TgCloud app `app9244204074` is at revision 14, webhook synchronized, static assets current (19 files), and the post-deploy root suite passed 320/320 tests. This is not a claim that OCR, clinical services, or medication reminders are active. See `docs/PROJECT-STATUS.md` for release boundaries.
+
 
 This package is an overlay update for the existing RxORA V2.3 Telegram Serverless project. The V2.3 deployment and database are already present in the user's Telegram Serverless app. V2.3.1 Phase 1 focuses only on stability, account preferences, bot conversation behavior, support identity, Mini App interface states and local file-preview handling.
 
