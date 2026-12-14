@@ -108,7 +108,18 @@ export function validateVersionedRegistryRecord(record) {
       assertFingerprint(record.credentialFingerprint, 'registry_credential_fingerprint_invalid');
       assertObject(record.encryptedCredential, 'registry_credential_envelope_invalid');
       if (Object.keys(record.encryptedCredential).some((key) => !['algorithm', 'iv', 'ciphertext'].includes(key)) || record.encryptedCredential.algorithm !== 'AES-256-GCM' || typeof record.encryptedCredential.iv !== 'string' || !record.encryptedCredential.iv || typeof record.encryptedCredential.ciphertext !== 'string' || !record.encryptedCredential.ciphertext) throw new Error('registry_credential_envelope_invalid');
-      if (Object.keys(record).some((key) => !['schemaVersion', 'type', 'id', 'provider', 'encryptedCredential', 'credentialFingerprint', 'connectionStatus', 'providerPrincipalRefs', 'verificationMetadata', 'createdAt', 'updatedAt', 'lastVerifiedAt'].includes(key))) throw new Error('registry_connection_field_invalid');
+      if (record.providerContext !== undefined) {
+        assertObject(record.providerContext, 'registry_connection_provider_context_invalid');
+        if (record.provider !== 'cloudflare' || Object.keys(record.providerContext).some((key) => !['kind', 'encryptedAccountId'].includes(key)) || record.providerContext.kind !== 'cloudflare_account') {
+          throw new Error('registry_connection_provider_context_invalid');
+        }
+        const encryptedAccountId = record.providerContext.encryptedAccountId;
+        assertObject(encryptedAccountId, 'registry_connection_provider_context_invalid');
+        if (Object.keys(encryptedAccountId).some((key) => !['algorithm', 'iv', 'ciphertext'].includes(key)) || encryptedAccountId.algorithm !== 'AES-256-GCM' || typeof encryptedAccountId.iv !== 'string' || !encryptedAccountId.iv || typeof encryptedAccountId.ciphertext !== 'string' || !encryptedAccountId.ciphertext) {
+          throw new Error('registry_connection_provider_context_invalid');
+        }
+      }
+      if (Object.keys(record).some((key) => !['schemaVersion', 'type', 'id', 'provider', 'encryptedCredential', 'credentialFingerprint', 'providerContext', 'connectionStatus', 'providerPrincipalRefs', 'verificationMetadata', 'createdAt', 'updatedAt', 'lastVerifiedAt'].includes(key))) throw new Error('registry_connection_field_invalid');
       if (typeof record.connectionStatus !== 'string' || !record.connectionStatus.trim() || record.connectionStatus.length > 40) throw new Error('registry_connection_status_invalid');
       if (!Array.isArray(record.providerPrincipalRefs) || record.providerPrincipalRefs.length > 32 ||
           record.providerPrincipalRefs.some((value) => typeof value !== 'string' || !SAFE_ID.test(value)) ||
