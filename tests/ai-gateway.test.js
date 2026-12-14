@@ -2210,6 +2210,8 @@ test('Cloudflare ProviderConnection account context is encrypted, connection-sco
   assert.equal(await decryptApiKey(stored.providerContext.encryptedAccountId, env.VAULT_ENCRYPTION_KEY, webcrypto), accountA);
   assert.equal(JSON.stringify(stored).includes(accountA), false);
   assert.equal(JSON.stringify(stored).includes(credential), false);
+  assert.throws(() => validateVersionedRegistryRecord({ ...stored, provider: 'groq' }), /registry_connection_provider_context_invalid/);
+  assert.throws(() => validateVersionedRegistryRecord({ ...stored, providerContext: { ...stored.providerContext, unexpected: true } }), /registry_connection_provider_context_invalid/);
 
   const unchanged = await aiGatewayWorker.fetch(ownerRequest('/owner/provider-connections/save', {
     id: connectionId, provider: 'cloudflare', apiKey: credential
