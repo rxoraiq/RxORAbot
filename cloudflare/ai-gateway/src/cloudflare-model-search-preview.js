@@ -177,7 +177,7 @@ export async function fetchCloudflareModelSearchPreview({
     const payload = parsed.payload;
     if (!isObject(payload) || payload.success !== true || !Array.isArray(payload.result) ||
         !Array.isArray(payload.errors) || !Array.isArray(payload.messages) || payload.errors.length > 0 ||
-        payload.messages.some(message => typeof message !== 'string')) {
+        payload.messages.length > 100) {
       fail('cloudflare_model_search_envelope_invalid');
     }
     if (payload.result.length > pageSize) fail('cloudflare_model_search_page_invalid');

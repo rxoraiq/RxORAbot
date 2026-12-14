@@ -744,12 +744,15 @@ export default function App() {
     }
     setAiBusy(true);setAiGatewayError('');setAiGatewayNotice('');
     try{
-      await callAiGateway('/owner/provider-connections/save',{
+      const saved=await callAiGateway<{connection:ProviderConnectionSummary}>('/owner/provider-connections/save',{
         ...(cloudflareConnectionId?{id:cloudflareConnectionId}:{}),
         provider:'cloudflare',
         apiKey:cloudflareApiKey.trim(),
         accountId:cloudflareAccountId
       });
+      if(!saved?.connection?.id)throw new Error('provider_connection_save_response_invalid');
+      setCloudflareConnectionId(saved.connection.id);
+      setCloudflarePreviewResult(null);
       setCloudflareApiKey('');
       setCloudflareAccountId('');
       await reloadProviderConnections();
@@ -1350,7 +1353,7 @@ export default function App() {
                      <input aria-label={rtl?'معرّف حساب Cloudflare':'Cloudflare account ID'} value={cloudflareAccountId} onChange={e=>setCloudflareAccountId(e.target.value)} maxLength={32} autoCapitalize="none" spellCheck={false} placeholder={rtl?'Cloudflare Account ID (32 خانة hex)':'Cloudflare Account ID (32 hex characters)'} />
                      <button className="secondary-button" type="submit" disabled={aiBusy||!cloudflareApiKey.trim()||!/^[a-fA-F0-9]{32}$/.test(cloudflareAccountId)}>{rtl?'حفظ اتصال Cloudflare مشفّراً':'Save encrypted Cloudflare connection'}</button>
                    </form>
-                   <small className="micro-note">{rtl?'يُخزّن معرّف الحساب ومفتاح API مشفّرين داخل Worker ولا يظهران في قائمة الاتصالات. هذه الخطوة تحفظ سياق الحساب فقط؛ اكتشاف النماذج يبقى معطّلاً إلى أن يُثبت مخطط استجابة Cloudflare الرسمي.':'The Worker encrypts both the account ID and API token; neither is returned in connection lists. This saves account context only. Model discovery remains disabled until Cloudflare documents or verifies the model-item response schema.'}</small>
+                   <small className="micro-note">{rtl?'يُخزّن معرّف الحساب ومفتاح API مشفّرين داخل Worker ولا يظهران في قائمة الاتصالات. تتوفر معاينة محدودة للقراءة فقط؛ ويظل استيراد النماذج إلى السجل محظوراً حتى توثيق المخطط ونطاق النماذج.':'The Worker encrypts both the account ID and API token; neither is returned in connection lists. A bounded read-only preview is available; catalog import stays blocked until the response schema and model scope are verified.'}</small>
                  </div>
                  <div style={{display:'flex',gap:8,flexWrap:'wrap',marginTop:10}}>
                    <button className="primary-button" type="button" disabled={aiBusy||aiGatewayStatus!=='online'||!cloudflareConnectionId||!providerConnections.some(item=>item.id===cloudflareConnectionId&&item.provider==='cloudflare'&&item.accountContextConfigured)} onClick={()=>void previewCloudflareModelCatalog()}>
@@ -1364,8 +1367,8 @@ export default function App() {
                      <small>{rtl?'بيانات مرصودة فقط. معرّف النموذج ونطاقه العام غير مثبتين؛ لم تُحفظ بيانات في السجل ولم تُنشأ صلاحيات أو تصنيفات تكلفة.':'Observed metadata only. Canonical model identity and provider-global scope are unverified; nothing was saved and no access or billing classification was created.'}</small>
                    </div>
                    <div className="admin-table" style={{marginTop:10}}>
-                     {cloudflarePreviewResult.models.map(model=><div className="admin-record" key={model.observedId}>
-                       <div className="ai-model-copy"><b>{model.name}</b><small>{model.taskName} · {new Date(model.createdAt).toLocaleDateString()}</small><small>{rtl?'Source ID المرصود (دلالته غير معتمدة): ':'Observed source ID (semantics unverified): '}{model.sourceIdObserved} · {model.tagCount} {rtl?'وسوم':'tags'} · {model.propertyCount} {rtl?'خصائص':'properties'}</small><small>{rtl?'الخصائص: ':'Properties: '}{model.propertyIds.join(', ')||'—'}</small></div>
+                     {cloudflarePreviewResult.models.map((model,index)=><div className="admin-record" key={`${model.observedId}:${index}`}>
+                       <div className="ai-model-copy"><b>{model.name}</b><small>{model.taskName} · {new Date(model.createdAt).toLocaleDateString()}</small><small>{model.description}</small><small>{rtl?'Source ID المرصود (دلالته غير معتمدة): ':'Observed source ID (semantics unverified): '}{model.sourceIdObserved} · {model.tagCount} {rtl?'وسوم':'tags'} · {model.propertyCount} {rtl?'خصائص':'properties'}</small><small>{rtl?'الخصائص: ':'Properties: '}{model.propertyIds.join(', ')||'—'}</small></div>
                      </div>)}
                      {cloudflarePreviewResult.models.length===0&&<div className="empty-state"><b>{rtl?'لا توجد سجلات في المعاينة المحدودة':'No model entries in the preview'}</b></div>}
                    </div>

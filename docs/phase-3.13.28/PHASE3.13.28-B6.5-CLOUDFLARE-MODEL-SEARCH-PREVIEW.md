@@ -10,7 +10,7 @@ Status: owner-only, read-only preview; no catalog persistence.
 - Requests are fixed HTTPS, `redirect: error`, `cache: no-store`; credentials are never logged or returned.
 
 ## Data handling
-The observed shape is validated for `id`, `name`, `source`, `description`, `task`, `created_at`, `tags`, and `properties`. `properties[].value` is validated as bounded JSON but is not returned to the Mini App. The preview returns only property identifiers/counts and explicitly labels source IDs as semantically unverified.
+The observed shape is validated for `id`, `name`, `source`, `description`, `task`, `created_at`, `tags`, and `properties`. `properties[].value` is validated as bounded JSON but is not returned to the Mini App. The preview returns only property identifiers/counts and explicitly labels source IDs as semantically unverified. The standard Cloudflare `messages` array is treated as structured metadata, bounded to 100 entries, ignored by the preview, and never forwarded to the Mini App.
 
 ## Why this is not a catalog importer
 The public API schema continues to describe `result` as generic objects, and the official SDK return type remains `unknown`. A sanitized eight-item sample showed UUID-shaped `id` and namespaced `name`, but did not define their identity semantics or establish `source` meaning, ownership, tenant visibility, or account-private/fine-tuned scope. No item is promoted to the provider-global catalog.

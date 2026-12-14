@@ -46,6 +46,17 @@ test('rejects malformed or incomplete observed model items', () => {
   assert.throws(() => normalizeCloudflareModelSearchPreviewItem({ ...item(), properties: [{ property_id: 'x' }] }), /cloudflare_model_search_properties_invalid/);
 });
 
+test('rejects an oversized Cloudflare messages metadata array', async () => {
+  await assert.rejects(() => fetchCloudflareModelSearchPreview({
+    accountId: ACCOUNT,
+    apiToken: TOKEN,
+    fetchImpl: async () => response({
+      ...envelope([]),
+      messages: Array.from({ length: 101 }, () => ({ code: 1000, message: 'information' }))
+    })
+  }), /cloudflare_model_search_envelope_invalid/);
+});
+
 test('paginates using the fixed HTTPS account endpoint and stops only after a valid empty page', async () => {
   const requests = [];
   const result = await fetchCloudflareModelSearchPreview({
@@ -75,6 +86,24 @@ test('paginates using the fixed HTTPS account endpoint and stops only after a va
   assert.equal(requests[0].init.cache, 'no-store');
   assert.equal(JSON.stringify(result).includes(TOKEN), false);
   assert.equal(JSON.stringify(result).includes(ACCOUNT), false);
+});
+
+test('accepts structured Cloudflare messages without exposing message contents in the preview', async () => {
+  const result = await fetchCloudflareModelSearchPreview({
+    accountId: ACCOUNT,
+    apiToken: TOKEN,
+    fetchImpl: async (url) => {
+      const page = Number(new URL(url).searchParams.get('page'));
+      return response({
+        ...envelope(page === 1 ? [item()] : []),
+        messages: [{ code: 1000, message: 'Informational provider metadata' }]
+      });
+    }
+  });
+  assert.equal(result.status, 'observed');
+  assert.equal(result.paginationComplete, true);
+  assert.equal(result.totalObserved, 1);
+  assert.equal(JSON.stringify(result).includes('Informational provider metadata'), false);
 });
 
 test('returns partial rather than complete when the page safety bound is reached', async () => {
