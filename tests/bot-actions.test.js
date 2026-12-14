@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { getBotActionResponse } from './bot-actions.js';
+import { getBotActionResponse } from '../tgcloud/lib/bot-actions.js';
 
 test('known bot actions return a localized response and a main-menu path', () => {
   for (const action of ['scan', 'drugs', 'reminders', 'plans', 'legal', 'help', 'app', 'support']) {
