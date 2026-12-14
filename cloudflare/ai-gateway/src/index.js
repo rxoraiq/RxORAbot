@@ -2729,7 +2729,7 @@ export default {
           : ['provider_connection_provider_immutable', 'provider_principal_provider_mismatch', 'provider_principal_not_verified', 'provider_principal_link_timestamp_invalid', 'provider_connection_write_conflict', 'registry_connection_fingerprint_conflict', 'registry_connection_fingerprint_key_version_missing', 'registry_connection_write_conflict', 'registry_principal_fingerprint_key_version_missing', 'registry_principal_write_conflict', 'registry_index_corrupt', 'registry_record_key_mismatch', 'registry_write_conflict'].includes(message) ? 409
           : ['provider_fingerprint_keyring_not_configured', 'provider_fingerprint_keyring_invalid', 'provider_fingerprint_crypto_unavailable', 'provider_connection_storage_unavailable', 'vault_encryption_key_not_configured', 'registry_storage_list_unavailable'].includes(message) ? 503
           : message === 'registry_rebuild_limit_exceeded' ? 413
-          : message === 'provider_not_supported' ? 400
+          : message === 'provider_not_supported' || message === 'provider_account_context_not_supported' ? 400
             : message === 'content_type_must_be_json' ? 415
               : message.includes('limit_reached') || message.includes('rate_limited') ? 429
                 : message === 'cloudflare_account_id_not_configured' || message === 'free_model_unavailable' || message === 'ai_providers_unavailable' || message.startsWith('provider_http_') ? 503
