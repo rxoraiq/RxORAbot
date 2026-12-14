@@ -36,4 +36,6 @@ test('custom emoji category can be supplied on the reply command', () => {
   assert.equal(getEmojiLabel({ text: '💊' }, { text: '/emoji_add #scan' }), 'scan');
   assert.equal(getEmojiLabel({ caption: '#brand' }, { text: '/emoji_add' }), 'brand');
   assert.equal(getEmojiLabel({ text: '💊' }, { text: '/emoji_add' }), 'general');
+  assert.equal(getEmojiLabel({ text: '/emoji_add #scan' }, { caption: '#brand' }), 'scan');
+  assert.equal(getEmojiLabel({ text: '/emoji_add' }, { caption: '#brand' }), 'brand');
 });
