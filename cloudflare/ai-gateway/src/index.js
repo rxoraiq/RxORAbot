@@ -727,7 +727,8 @@ function publicProviderConnection(record) {
     createdAt: record.createdAt,
     updatedAt: record.updatedAt,
     lastVerifiedAt: record.lastVerifiedAt,
-    hasCredential: true
+    hasCredential: true,
+    accountContextConfigured: Boolean(record.providerContext?.kind === 'cloudflare_account' && record.providerContext.encryptedAccountId?.algorithm === 'AES-256-GCM')
   };
 }
 
@@ -844,11 +845,16 @@ async function handleOwnerProviderConnectionRoute(path, body, env) {
   }
 
   if (path === '/owner/provider-connections/save') {
-    assertProviderConnectionBody(body, ['id', 'provider', 'apiKey']);
+    assertProviderConnectionBody(body, ['id', 'provider', 'apiKey', 'accountId']);
     const provider = typeof body.provider === 'string' ? body.provider.trim() : '';
     if (!Object.hasOwn(PROVIDERS, provider)) throw new Error('provider_not_supported');
     const apiKey = typeof body.apiKey === 'string' ? body.apiKey.trim() : '';
     if (apiKey.length < 8 || apiKey.length > 1024 || /[\r\n]/.test(apiKey)) throw new Error('api_key_invalid');
+    const hasAccountId = Object.hasOwn(body, 'accountId');
+    if (provider !== 'cloudflare' && hasAccountId) throw new Error('provider_account_context_not_supported');
+    if (hasAccountId && (typeof body.accountId !== 'string' || !/^[a-f0-9]{32}$/i.test(body.accountId))) {
+      throw new Error('provider_account_id_invalid');
+    }
     if (body.id !== undefined && (typeof body.id !== 'string' || !PROVIDER_CONNECTION_ID.test(body.id))) {
       throw new Error('provider_connection_id_invalid');
     }
@@ -863,10 +869,36 @@ async function handleOwnerProviderConnectionRoute(path, body, env) {
     const fingerprintCandidates = await fingerprintCredentialCandidates(apiKey, provider, keyring);
     const activeFingerprint = fingerprintCandidates.find((item) => item.keyVersion === keyring.activeKeyVersion);
     if (!activeFingerprint) throw new Error('provider_fingerprint_keyring_invalid');
-
-    if (existing && fingerprintCandidates.some((item) =>
+    const credentialUnchanged = Boolean(existing && fingerprintCandidates.some((item) =>
       item.keyVersion === existing.credentialFingerprint.keyVersion && item.value === existing.credentialFingerprint.value
-    )) {
+    ));
+
+    let providerContext = existing?.providerContext;
+    if (provider === 'cloudflare') {
+      if (!credentialUnchanged && !hasAccountId) throw new Error('provider_account_id_required');
+      if (hasAccountId) {
+        if (credentialUnchanged && existing?.providerContext?.encryptedAccountId) {
+          const previousAccountId = await decryptApiKey(existing.providerContext.encryptedAccountId, env.VAULT_ENCRYPTION_KEY);
+          if (previousAccountId === body.accountId) {
+            return jsonResponse(200, {
+              saved: false,
+              disposition: 'unchanged',
+              connection: publicProviderConnection(existing)
+            });
+          }
+        }
+        providerContext = {
+          kind: 'cloudflare_account',
+          encryptedAccountId: await encryptApiKey(body.accountId, env.VAULT_ENCRYPTION_KEY)
+        };
+      } else if (credentialUnchanged) {
+        return jsonResponse(200, {
+          saved: false,
+          disposition: 'unchanged',
+          connection: publicProviderConnection(existing)
+        });
+      }
+    } else if (credentialUnchanged) {
       return jsonResponse(200, {
         saved: false,
         disposition: 'unchanged',
@@ -875,16 +907,21 @@ async function handleOwnerProviderConnectionRoute(path, body, env) {
     }
 
     const now = new Date(Math.max(Date.now(), existing ? Date.parse(existing.updatedAt) + 1 : 0)).toISOString();
-    const encryptedCredential = await encryptApiKey(apiKey, env.VAULT_ENCRYPTION_KEY);
-    const record = createProviderConnectionRecord({
-      id: existing?.id || crypto.randomUUID(),
-      provider,
-      encryptedCredential,
-      credentialFingerprint: activeFingerprint,
-      createdAt: existing?.createdAt || now
-    });
+    const encryptedCredential = credentialUnchanged
+      ? existing.encryptedCredential
+      : await encryptApiKey(apiKey, env.VAULT_ENCRYPTION_KEY);
+    const record = credentialUnchanged
+      ? { ...existing, providerContext, updatedAt: now }
+      : createProviderConnectionRecord({
+          id: existing?.id || crypto.randomUUID(),
+          provider,
+          encryptedCredential,
+          credentialFingerprint: activeFingerprint,
+          providerContext,
+          createdAt: existing?.createdAt || now
+        });
     // A changed credential invalidates all previously attached provider principals.
-    record.providerPrincipalRefs = [];
+    if (!credentialUnchanged) record.providerPrincipalRefs = [];
     record.updatedAt = now;
     const saved = await providerConnectionRegistryRequest(env, '/registry/v1/provider-connection/upsert', {
       record,
@@ -2692,7 +2729,7 @@ export default {
           : ['provider_connection_provider_immutable', 'provider_principal_provider_mismatch', 'provider_principal_not_verified', 'provider_principal_link_timestamp_invalid', 'provider_connection_write_conflict', 'registry_connection_fingerprint_conflict', 'registry_connection_fingerprint_key_version_missing', 'registry_connection_write_conflict', 'registry_principal_fingerprint_key_version_missing', 'registry_principal_write_conflict', 'registry_index_corrupt', 'registry_record_key_mismatch', 'registry_write_conflict'].includes(message) ? 409
           : ['provider_fingerprint_keyring_not_configured', 'provider_fingerprint_keyring_invalid', 'provider_fingerprint_crypto_unavailable', 'provider_connection_storage_unavailable', 'vault_encryption_key_not_configured', 'registry_storage_list_unavailable'].includes(message) ? 503
           : message === 'registry_rebuild_limit_exceeded' ? 413
-          : message === 'provider_not_supported' ? 400
+          : message === 'provider_not_supported' || message === 'provider_account_context_not_supported' ? 400
             : message === 'content_type_must_be_json' ? 415
               : message.includes('limit_reached') || message.includes('rate_limited') ? 429
                 : message === 'cloudflare_account_id_not_configured' || message === 'free_model_unavailable' || message === 'ai_providers_unavailable' || message.startsWith('provider_http_') ? 503
@@ -2703,7 +2740,7 @@ export default {
                           : 500;
       const safeCodes = new Set([
         'gateway_auth_not_configured', 'owner_access_denied', 'telegram_init_data_missing_or_invalid',
-        'provider_connection_input_invalid', 'provider_model_definition_page_limit_invalid', 'provider_model_definition_cursor_invalid', 'provider_connection_id_invalid', 'provider_connection_page_limit_invalid',
+        'provider_connection_input_invalid', 'provider_account_context_not_supported', 'provider_account_id_invalid', 'provider_account_id_required', 'provider_model_definition_page_limit_invalid', 'provider_model_definition_cursor_invalid', 'provider_connection_id_invalid', 'provider_connection_page_limit_invalid',
         'provider_connection_cursor_invalid', 'provider_connection_not_found', 'provider_connection_provider_immutable',
         'provider_connection_storage_unavailable', 'provider_principal_page_limit_invalid', 'provider_principal_cursor_invalid',
         'provider_principal_input_invalid', 'provider_principal_id_invalid', 'provider_principal_scope_invalid', 'provider_principal_identifier_invalid',

@@ -168,6 +168,7 @@ export function createProviderConnectionRecord({
   provider,
   encryptedCredential,
   credentialFingerprint,
+  providerContext = undefined,
   createdAt = new Date().toISOString()
 }) {
   const record = {
@@ -177,6 +178,7 @@ export function createProviderConnectionRecord({
     provider,
     encryptedCredential,
     credentialFingerprint,
+    ...(providerContext === undefined ? {} : { providerContext }),
     connectionStatus: 'unverified',
     providerPrincipalRefs: [],
     verificationMetadata: { source: 'owner_configured', checkedAt: null, confidence: 'low' },

@@ -2184,6 +2184,85 @@ test('owner ProviderConnection workflows encrypt credentials and never expose fi
   assert.equal(env.AI_REGISTRY.storage.kv.get('providerConnection:v1:' + id), undefined);
 });
 
+test('Cloudflare ProviderConnection account context is encrypted, connection-scoped and write-only', async () => {
+  const env = makeEnv();
+  const accountA = '0123456789abcdef0123456789abcdef';
+  const accountB = 'abcdef0123456789abcdef0123456789';
+  const credential = 'cloudflare-account-token-secret-123';
+
+  const created = await aiGatewayWorker.fetch(ownerRequest('/owner/provider-connections/save', {
+    provider: 'cloudflare', apiKey: credential, accountId: accountA
+  }), env);
+  assert.equal(created.status, 200, await created.clone().text());
+  const createdPayload = await created.json();
+  const connectionId = createdPayload.connection.id;
+  assert.equal(createdPayload.disposition, 'created');
+  assert.equal(createdPayload.connection.accountContextConfigured, true);
+  assert.equal(JSON.stringify(createdPayload).includes(accountA), false);
+  assert.equal(JSON.stringify(createdPayload).includes('encryptedAccountId'), false);
+  assert.equal(JSON.stringify(createdPayload).includes('ciphertext'), false);
+
+  const storageKey = 'providerConnection:v1:' + connectionId;
+  const stored = env.AI_REGISTRY.storage.kv.get(storageKey);
+  assert.equal(stored.providerContext.kind, 'cloudflare_account');
+  assert.equal(stored.providerContext.encryptedAccountId.algorithm, 'AES-256-GCM');
+  assert.notEqual(stored.providerContext.encryptedAccountId.ciphertext, accountA);
+  assert.equal(await decryptApiKey(stored.providerContext.encryptedAccountId, env.VAULT_ENCRYPTION_KEY, webcrypto), accountA);
+  assert.equal(JSON.stringify(stored).includes(accountA), false);
+  assert.equal(JSON.stringify(stored).includes(credential), false);
+  assert.throws(() => validateVersionedRegistryRecord({ ...stored, provider: 'groq' }), /registry_connection_provider_context_invalid/);
+  assert.throws(() => validateVersionedRegistryRecord({ ...stored, providerContext: { ...stored.providerContext, unexpected: true } }), /registry_connection_provider_context_invalid/);
+
+  const unchanged = await aiGatewayWorker.fetch(ownerRequest('/owner/provider-connections/save', {
+    id: connectionId, provider: 'cloudflare', apiKey: credential
+  }), env);
+  assert.equal(unchanged.status, 200);
+  assert.equal((await unchanged.json()).disposition, 'unchanged');
+
+  const changedContext = await aiGatewayWorker.fetch(ownerRequest('/owner/provider-connections/save', {
+    id: connectionId, provider: 'cloudflare', apiKey: credential, accountId: accountB
+  }), env);
+  assert.equal(changedContext.status, 200);
+  assert.equal((await changedContext.json()).disposition, 'updated');
+  const updated = env.AI_REGISTRY.storage.kv.get(storageKey);
+  assert.equal(await decryptApiKey(updated.providerContext.encryptedAccountId, env.VAULT_ENCRYPTION_KEY, webcrypto), accountB);
+
+  const missingContextOnCredentialChange = await aiGatewayWorker.fetch(ownerRequest('/owner/provider-connections/save', {
+    id: connectionId, provider: 'cloudflare', apiKey: 'cloudflare-replacement-token-456'
+  }), env);
+  assert.equal(missingContextOnCredentialChange.status, 400);
+  assert.equal((await missingContextOnCredentialChange.json()).error, 'provider_account_id_required');
+  assert.equal(env.AI_REGISTRY.storage.kv.get(storageKey).credentialFingerprint.value, updated.credentialFingerprint.value);
+
+  const replaced = await aiGatewayWorker.fetch(ownerRequest('/owner/provider-connections/save', {
+    id: connectionId, provider: 'cloudflare', apiKey: 'cloudflare-replacement-token-456', accountId: accountA
+  }), env);
+  assert.equal(replaced.status, 200);
+  assert.equal((await replaced.json()).connection.accountContextConfigured, true);
+  const replacedRecord = env.AI_REGISTRY.storage.kv.get(storageKey);
+  assert.equal(await decryptApiKey(replacedRecord.providerContext.encryptedAccountId, env.VAULT_ENCRYPTION_KEY, webcrypto), accountA);
+  assert.deepEqual(replacedRecord.providerPrincipalRefs, []);
+
+  const listed = await aiGatewayWorker.fetch(ownerRequest('/owner/provider-connections/list', { limit: 10 }), env);
+  const listedPayload = await listed.json();
+  assert.equal(listed.status, 200);
+  assert.equal(listedPayload.connections[0].accountContextConfigured, true);
+  assert.equal(JSON.stringify(listedPayload).includes(accountA), false);
+  assert.equal(JSON.stringify(listedPayload).includes('ciphertext'), false);
+
+  const invalid = await aiGatewayWorker.fetch(ownerRequest('/owner/provider-connections/save', {
+    provider: 'cloudflare', apiKey: 'cloudflare-invalid-account-token', accountId: 'not-32-hex'
+  }), env);
+  assert.equal(invalid.status, 400);
+  assert.equal((await invalid.json()).error, 'provider_account_id_invalid');
+
+  const nonCloudflare = await aiGatewayWorker.fetch(ownerRequest('/owner/provider-connections/save', {
+    provider: 'groq', apiKey: 'groq-provider-token-123', accountId: accountA
+  }), env);
+  assert.equal(nonCloudflare.status, 400);
+  assert.equal((await nonCloudflare.json()).error, 'provider_account_context_not_supported');
+});
+
 test('ProviderConnection deduplication checks retained HMAC versions atomically', async () => {
   const oldHmac = randomBytes(32).toString('base64');
   const newHmac = randomBytes(32).toString('base64');
