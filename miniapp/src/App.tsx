@@ -661,7 +661,7 @@ export default function App() {
     setProviderConnections(connections);
     setOpenRouterConnectionId((current)=>connections.some((item)=>item.id===current&&item.provider==='openrouter')?current:(connections.find((item)=>item.provider==='openrouter')?.id||''));
     setTogetherConnectionId((current)=>connections.some((item)=>item.id===current&&item.provider==='together')?current:(connections.find((item)=>item.provider==='together')?.id||''));
-    setCloudflareConnectionId((current)=>connections.some((item)=>item.id===current&&item.provider==='cloudflare')?current:(connections.find((item)=>item.provider==='cloudflare')?.id||''));
+    setCloudflareConnectionId((current)=>connections.some((item)=>item.id===current&&item.provider==='cloudflare')?current:'');
   }
   async function saveOpenRouterConnection(){
     if(!isOwner||demoMode||!openRouterApiKey.trim())return;
