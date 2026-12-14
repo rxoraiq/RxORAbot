@@ -50,6 +50,7 @@ export const reminders = table('reminders', {
   dueAt: integer('due_at').notNull(),
   timezone: text('timezone').notNull().default('UTC'),
   status: text('status').notNull().default('pending'),
+  sendingAt: integer('sending_at').notNull().default(0),
   sentAt: integer('sent_at'),
   createdAt: integer('created_at', { mode: 'timestamp' }).notNull().default(sql`(unixepoch())`)
 }, (t) => ({

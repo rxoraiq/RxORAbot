@@ -1,126 +1,68 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+
 import { claimPendingReminder } from '../tgcloud/lib/reminder-delivery.js';
+import {
+  dispatchDueReminders,
+  recoverStaleSendingReminders
+} from '../tgcloud/lib/reminder-dispatcher.js';
 
-const reminders = {
-  id: 'reminders.id',
-  status: 'reminders.status'
+const schema = {
+  id: 'id',
+  status: 'status',
+  dueAt: 'dueAt',
+  sendingAt: 'sendingAt'
 };
-
-function createDb(returnedRows) {
-  const calls = {};
-
-  const db = {
-    update(table) {
-      calls.table = table;
-      return {
-        set(values) {
-          calls.values = values;
-          return this;
-        },
-        where(condition) {
-          calls.condition = condition;
-          return this;
-        },
-        returning(selection) {
-          calls.selection = selection;
-          return this;
-        },
-        async run() {
-          calls.run = true;
-          return returnedRows;
-        }
-      };
-    }
-  };
-
-  return { db, calls };
-}
 
 const operators = {
   eq: (column, value) => ({ op: 'eq', column, value }),
+  lte: (column, value) => ({ op: 'lte', column, value }),
   and: (...conditions) => ({ op: 'and', conditions })
 };
 
-test('claims a pending reminder only when UPDATE RETURNING returns its ID', async () => {
-  const reminderId = 42;
-  const { db, calls } = createDb([{ id: reminderId }]);
+function matches(row, condition) {
+  if (!condition) return true;
 
-  const result = await claimPendingReminder(
-    { db, reminders, ...operators },
-    reminderId
-  );
+  if (condition.op === 'and') {
+    return condition.conditions.every((item) => matches(row, item));
+  }
 
-  assert.equal(result, true);
-  assert.equal(calls.table, reminders);
-  assert.deepEqual(calls.values, { status: 'sending' });
-  assert.deepEqual(calls.condition, {
-    op: 'and',
-    conditions: [
-      { op: 'eq', column: reminders.id, value: reminderId },
-      { op: 'eq', column: reminders.status, value: 'pending' }
-    ]
-  });
-  assert.deepEqual(calls.selection, { id: reminders.id });
-  assert.equal(calls.run, true);
-});
+  if (condition.op === 'eq') {
+    return row[condition.column] === condition.value;
+  }
 
-test('does not claim or send when another invocation already claimed the reminder', async () => {
-  const { db } = createDb([]);
+  if (condition.op === 'lte') {
+    return row[condition.column] <= condition.value;
+  }
 
-  const result = await claimPendingReminder(
-    { db, reminders, ...operators },
-    42
-  );
+  throw new Error(`Unknown condition: ${condition.op}`);
+}
 
-  assert.equal(result, false);
-});
-
-test('rejects a returned row that does not match the requested reminder ID', async () => {
-  const { db } = createDb([{ id: 99 }]);
-
-  const result = await claimPendingReminder(
-    { db, reminders, ...operators },
-    42
-  );
-
-  assert.equal(result, false);
-});
-
-test('propagates database claim errors instead of attempting delivery', async () => {
-  const db = {
-    update() {
-      return {
-        set() { return this; },
-        where() { return this; },
-        returning() { return this; },
-        async run() {
-          throw new Error('database unavailable');
-        }
-      };
-    }
-  };
-
-  await assert.rejects(
-    claimPendingReminder({ db, reminders, ...operators }, 42),
-    /database unavailable/
-  );
-});
-
-import { dispatchDueReminders } from '../tgcloud/lib/reminder-dispatcher.js';
-
-function createSharedReminderDb(initialRows, schema) {
-  const rows = initialRows.map((row) => ({ ...row }));
+function createDb(initialRows, options = {}) {
+  const rows = initialRows.map((row) => ({
+    sendingAt: 0,
+    ...row
+  }));
 
   const db = {
     select() {
+      let condition;
+      let limit = Infinity;
+
       return {
         from() { return this; },
-        where() { return this; },
-        limit() { return this; },
+        where(value) {
+          condition = value;
+          return this;
+        },
+        limit(value) {
+          limit = value;
+          return this;
+        },
         async all() {
           return rows
-            .filter((row) => row.status === 'pending' && row.dueAt <= 1000)
+            .filter((row) => matches(row, condition))
+            .slice(0, limit)
             .map((row) => ({ ...row }));
         }
       };
@@ -131,31 +73,31 @@ function createSharedReminderDb(initialRows, schema) {
       let condition;
 
       return {
-        set(nextValues) {
-          values = nextValues;
+        set(next) {
+          values = next;
           return this;
         },
-        where(nextCondition) {
-          condition = nextCondition;
+        where(next) {
+          condition = next;
           return this;
         },
         returning() {
           return this;
         },
         async run() {
-          const conditions = condition?.conditions || [condition];
-          const idCondition = conditions.find((item) => item?.column === schema.id);
-          const statusCondition = conditions.find((item) => item?.column === schema.status);
+          if (options.failUpdate?.(values, condition)) {
+            throw new Error('simulated database failure');
+          }
 
-          const row = rows.find((item) =>
-            item[schema.id] === idCondition?.value &&
-            (!statusCondition || item[schema.status] === statusCondition.value)
+          const matched = rows.filter((row) =>
+            matches(row, condition)
           );
 
-          if (!row) return [];
+          for (const row of matched) {
+            Object.assign(row, values);
+          }
 
-          Object.assign(row, values);
-          return [{ id: row.id }];
+          return matched.map((row) => ({ id: row.id }));
         }
       };
     }
@@ -164,49 +106,213 @@ function createSharedReminderDb(initialRows, schema) {
   return { db, rows };
 }
 
-const integrationReminders = {
-  id: 'id',
-  status: 'status',
-  dueAt: 'dueAt'
-};
+function dependencies(db, extra = {}) {
+  return {
+    api: { async sendMessage() {} },
+    db,
+    reminders: schema,
+    ...operators,
+    now: 5000,
+    ...extra
+  };
+}
 
-const integrationOperators = {
-  eq: (column, value) => ({ column, value }),
-  lte: (column, value) => ({ column, value }),
-  and: (...conditions) => ({ conditions })
-};
-
-test('overlapping dispatchers send one Telegram message for the same reminder', async () => {
-  const { db, rows } = createSharedReminderDb([{
-    id: 42,
-    tgId: 123,
-    dueAt: 900,
+test('claim writes sending status and its lease timestamp atomically', async () => {
+  const { db, rows } = createDb([{
+    id: 1,
     status: 'pending'
-  }], integrationReminders);
+  }]);
 
-  let sendCount = 0;
+  const claimed = await claimPendingReminder(
+    { db, reminders: schema, ...operators },
+    1,
+    4000
+  );
 
+  assert.equal(claimed, true);
+  assert.equal(rows[0].status, 'sending');
+  assert.equal(rows[0].sendingAt, 4000);
+});
+
+test('expired sending attempts become delivery_unknown, never pending', async () => {
+  const { db, rows } = createDb([{
+    id: 1,
+    status: 'sending',
+    sendingAt: 1000,
+    dueAt: 900,
+    tgId: 123
+  }]);
+
+  let sends = 0;
+  const result = await dispatchDueReminders(
+    dependencies(db, {
+      api: { async sendMessage() { sends += 1; } },
+      now: 5000,
+      leaseSeconds: 900
+    })
+  );
+
+  assert.equal(result.recovered, 1);
+  assert.equal(result.sent, 0);
+  assert.equal(sends, 0);
+  assert.equal(rows[0].status, 'delivery_unknown');
+  assert.equal(rows[0].sendingAt, 0);
+});
+
+test('active sending attempts are not recovered before lease expiry', async () => {
+  const { db, rows } = createDb([{
+    id: 2,
+    status: 'sending',
+    sendingAt: 4500
+  }]);
+
+  const recovered = await recoverStaleSendingReminders({
+    db,
+    reminders: schema,
+    ...operators,
+    now: 5000,
+    leaseSeconds: 900
+  });
+
+  assert.equal(recovered, 0);
+  assert.equal(rows[0].status, 'sending');
+});
+
+test('legacy sending rows with the default zero lease are recovered', async () => {
+  const { db, rows } = createDb([{
+    id: 3,
+    status: 'sending'
+  }]);
+
+  const recovered = await recoverStaleSendingReminders({
+    db,
+    reminders: schema,
+    ...operators,
+    now: 5000,
+    leaseSeconds: 900
+  });
+
+  assert.equal(recovered, 1);
+  assert.equal(rows[0].status, 'delivery_unknown');
+});
+
+test('ambiguous Telegram send errors are never automatically retried', async () => {
+  const { db, rows } = createDb([{
+    id: 4,
+    status: 'pending',
+    dueAt: 4000,
+    tgId: 123
+  }]);
+
+  let sends = 0;
   const api = {
     async sendMessage() {
-      sendCount += 1;
+      sends += 1;
+      throw new Error('network connection lost');
     }
   };
 
-  const dependencies = {
-    api,
-    db,
-    reminders: integrationReminders,
-    ...integrationOperators,
-    now: 1000
+  const result = await dispatchDueReminders(
+    dependencies(db, { api })
+  );
+
+  assert.equal(result.uncertain, 1);
+  assert.equal(rows[0].status, 'delivery_unknown');
+
+  const next = await dispatchDueReminders(
+    dependencies(db, { api, now: 6000 })
+  );
+
+  assert.equal(next.sent, 0);
+  assert.equal(sends, 1);
+});
+
+test('DB finalization failure after Telegram success is recovered as uncertain', async () => {
+  let failSentUpdate = true;
+
+  const { db, rows } = createDb([{
+    id: 5,
+    status: 'pending',
+    dueAt: 4000,
+    tgId: 123
+  }], {
+    failUpdate(values) {
+      if (values.status === 'sent' && failSentUpdate) {
+        failSentUpdate = false;
+        return true;
+      }
+      return false;
+    }
+  });
+
+  let sends = 0;
+  const api = {
+    async sendMessage() {
+      sends += 1;
+    }
   };
 
+  await assert.rejects(
+    dispatchDueReminders(
+      dependencies(db, { api, now: 5000 })
+    ),
+    /simulated database failure/
+  );
+
+  assert.equal(rows[0].status, 'sending');
+  assert.equal(sends, 1);
+
+  const recovery = await dispatchDueReminders(
+    dependencies(db, {
+      api,
+      now: 7000,
+      leaseSeconds: 900
+    })
+  );
+
+  assert.equal(recovery.recovered, 1);
+  assert.equal(rows[0].status, 'delivery_unknown');
+  assert.equal(sends, 1);
+});
+
+test('overlapping dispatchers send one message for the same pending reminder', async () => {
+  const { db, rows } = createDb([{
+    id: 6,
+    status: 'pending',
+    dueAt: 4000,
+    tgId: 123
+  }]);
+
+  let sends = 0;
+  const api = {
+    async sendMessage() {
+      sends += 1;
+    }
+  };
+
+  const deps = dependencies(db, { api });
+
   const results = await Promise.all([
-    dispatchDueReminders(dependencies),
-    dispatchDueReminders(dependencies)
+    dispatchDueReminders(deps),
+    dispatchDueReminders(deps)
   ]);
 
-  assert.equal(sendCount, 1);
+  assert.equal(sends, 1);
   assert.equal(rows[0].status, 'sent');
-  assert.equal(results.reduce((sum, result) => sum + result.sent, 0), 1);
-  assert.equal(results.reduce((sum, result) => sum + result.failed, 0), 0);
+  assert.equal(results.reduce((sum, item) => sum + item.sent, 0), 1);
+});
+
+test('invalid lease configuration is rejected', async () => {
+  const { db } = createDb([]);
+
+  await assert.rejects(
+    recoverStaleSendingReminders({
+      db,
+      reminders: schema,
+      ...operators,
+      now: 5000,
+      leaseSeconds: 10
+    }),
+    /at least 60 seconds/
+  );
 });

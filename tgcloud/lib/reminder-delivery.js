@@ -1,6 +1,13 @@
-export async function claimPendingReminder({ db, reminders, and, eq }, reminderId) {
+export async function claimPendingReminder(
+  { db, reminders, and, eq },
+  reminderId,
+  now = Math.floor(Date.now() / 1000)
+) {
   const claimed = await db.update(reminders)
-    .set({ status: 'sending' })
+    .set({
+      status: 'sending',
+      sendingAt: now
+    })
     .where(and(
       eq(reminders.id, reminderId),
       eq(reminders.status, 'pending')
