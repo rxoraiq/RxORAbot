@@ -3,6 +3,7 @@ import { api } from 'sdk';
 import { getLanguage, t } from '../lib/i18n.js';
 import { getOrCreateUser } from '../lib/users.js';
 import { publicBotConfig } from '../lib/roles.js';
+import { buildMiniAppPageUrl } from '../lib/miniapp-url.js';
 
 export default async function (query) {
   const message = query.message;
@@ -23,12 +24,24 @@ export default async function (query) {
     drugs: lang === 'ar'
       ? 'قاعدة الأدوية الموثوقة لم تُربط بعد. لن نعرض نتائج دوائية تجريبية على أنها معلومات طبية.'
       : 'The authoritative medication database is not connected yet. We will not present demo results as clinical information.',
-    reminders: lang === 'ar'
-      ? 'إدارة التذكيرات قيد الإعداد. لا تعتمد على البوت حالياً لتنبيه جرعات علاجية.'
-      : 'Reminder management is being configured. Do not rely on this bot for medication-dose alerts.',
     legal: lang === 'ar' ? 'افتح مركز الشروط والخصوصية من تطبيق RxORA.' : 'Open the Terms and Privacy Center in the RxORA Mini App.',
     help: t(lang, 'help')
   };
+
+  if (action === 'reminders') {
+    const config = publicBotConfig();
+    await api.sendMessage({
+      chat_id: chatId,
+      ...(threadId ? { message_thread_id: threadId } : {}),
+      text: lang === 'ar'
+        ? 'يمكنك تنظيم المواعيد المحفوظة من تطبيق RxORA. تنبيه مهم: الإرسال التلقائي معطّل حالياً؛ لا تعتمدي عليه لتذكير جرعات العلاج أو لأي حالة حرجة. استخدمي وسيلة تذكير موثوقة مستقلة.'
+        : 'You can manage saved entries in RxORA. Important: automatic delivery is currently disabled. Do not rely on RxORA for medication-dose or time-critical alerts; use an independent reliable reminder.',
+      reply_markup: buildMiniAppPageUrl(config.miniAppUrl, 'schedule') ? {
+        inline_keyboard: [[{ text: lang === 'ar' ? 'فتح التذكيرات في RxORA' : 'Open reminders in RxORA', web_app: { url: buildMiniAppPageUrl(config.miniAppUrl, 'schedule') }, style: 'primary' }]]
+      } : undefined
+    });
+    return;
+  }
 
   if (action === 'plans') {
     const config = publicBotConfig();

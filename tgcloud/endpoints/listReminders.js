@@ -1,9 +1,14 @@
-import { db } from 'sdk';
+import { db, EndpointError } from 'sdk';
 import { eq, desc } from 'sdk/db';
 import { reminders } from '../schema.js';
 
 export default async function (_input, ctx) {
-  const tgId = Number(ctx.initData.user.id);
+  const user = ctx?.initData?.user;
+  const tgId = Number(user?.id);
+  if (!Number.isSafeInteger(tgId) || tgId <= 0) {
+    throw new EndpointError('A verified Telegram session is required.', { code: 'UNAUTHORIZED' });
+  }
+
   return await db.select({
     id: reminders.id,
     label: reminders.label,

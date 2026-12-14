@@ -56,3 +56,9 @@ For local UI inspection only, the app automatically enables a clearly labelled s
 - Patient & Medication Review is available as a session-only workspace. Do not enter real patient identifiers or health information during local preview.
 - Clinical verification is intentionally marked not performed until a trusted, licensed clinical drug reference source is selected and reviewed.
 - See `PHASE3.2-CHANGELOG.md` and `docs/PHASE3-BATCH2-APPLY-TERMUX.md` for details and application instructions.
+
+
+## Phase 3.13.27 — Reminder organizer (reviewed, not deployed)
+The reminder screen now supports a bilingual personal organizer, verified-account listing, optional revocable health-data consent, validated scheduling metadata and safe cancellation of pending entries. Consent withdrawal cancels pending reminders and the dispatcher checks consent before delivery. Automatic Telegram delivery remains disabled; the organizer must not be used as a medication alarm or emergency service. See `PHASE3.13.27-CHANGELOG.md` and `docs/PROJECT-STATUS.md`.
+
+The Terms/Privacy acknowledgement bundle is now `2026-12-14-v1`. Existing users must review the updated notices. No schema migration, deployment, webhook change or schedule activation is included.
