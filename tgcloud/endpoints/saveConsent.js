@@ -2,14 +2,7 @@ import { db, EndpointError } from 'sdk';
 import { and, eq } from 'sdk/db';
 import { consents, reminders } from '../schema.js';
 import { POLICY_VERSION } from '../lib/consent.js';
-
-const ALLOWED = new Set([
-  'terms_ack',
-  'privacy_ack',
-  'health_data_processing',
-  'optional_analytics',
-  'marketing'
-]);
+import { validateConsentInput } from '../lib/consent-input.js';
 
 export default async function (input, ctx) {
   const user = ctx?.initData?.user;
@@ -17,18 +10,17 @@ export default async function (input, ctx) {
   if (!Number.isSafeInteger(tgId) || tgId <= 0) {
     throw new EndpointError('A verified Telegram session is required.', { code: 'UNAUTHORIZED' });
   }
-  const consentType = String(input?.consentType || '');
-  const granted = input?.granted === true;
-
-  if (!ALLOWED.has(consentType)) {
-    throw new EndpointError('Unknown consent category.', { code: 'INVALID_CONSENT' });
+  const validation = validateConsentInput(input, POLICY_VERSION);
+  if (!validation.ok) {
+    const messages = {
+      INVALID_CONSENT: 'Unknown consent category.',
+      INVALID_CONSENT_CHOICE: 'Consent choice must be an explicit boolean.',
+      POLICY_VERSION_MISMATCH: 'The policy has changed. Reload and review it again.',
+      OPTIONAL_CONSENT_REQUIRED: 'Optional consent cannot be made mandatory.'
+    };
+    throw new EndpointError(messages[validation.code], { code: validation.code });
   }
-  if (input?.policyVersion !== POLICY_VERSION) {
-    throw new EndpointError('The policy has changed. Reload and review it again.', { code: 'POLICY_VERSION_MISMATCH' });
-  }
-  if ((consentType === 'optional_analytics' || consentType === 'marketing') && input?.required === true) {
-    throw new EndpointError('Optional consent cannot be made mandatory.', { code: 'OPTIONAL_CONSENT_REQUIRED' });
-  }
+  const { consentType, granted } = validation.value;
 
   await db.insert(consents).values({
     tgId,
