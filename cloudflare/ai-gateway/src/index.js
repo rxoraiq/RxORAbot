@@ -2740,7 +2740,7 @@ export default {
                           : 500;
       const safeCodes = new Set([
         'gateway_auth_not_configured', 'owner_access_denied', 'telegram_init_data_missing_or_invalid',
-        'provider_connection_input_invalid', 'provider_model_definition_page_limit_invalid', 'provider_model_definition_cursor_invalid', 'provider_connection_id_invalid', 'provider_connection_page_limit_invalid',
+        'provider_connection_input_invalid', 'provider_account_context_not_supported', 'provider_account_id_invalid', 'provider_account_id_required', 'provider_model_definition_page_limit_invalid', 'provider_model_definition_cursor_invalid', 'provider_connection_id_invalid', 'provider_connection_page_limit_invalid',
         'provider_connection_cursor_invalid', 'provider_connection_not_found', 'provider_connection_provider_immutable',
         'provider_connection_storage_unavailable', 'provider_principal_page_limit_invalid', 'provider_principal_cursor_invalid',
         'provider_principal_input_invalid', 'provider_principal_id_invalid', 'provider_principal_scope_invalid', 'provider_principal_identifier_invalid',
