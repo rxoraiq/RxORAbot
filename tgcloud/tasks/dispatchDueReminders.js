@@ -5,6 +5,11 @@ import { dispatchDueReminders } from '../lib/reminder-dispatcher.js';
 
 export default async function () {
   return dispatchDueReminders({
-    api, db, reminders, and, eq, lte
+    api,
+    db,
+    reminders,
+    and,
+    eq,
+    lte
   });
 }
