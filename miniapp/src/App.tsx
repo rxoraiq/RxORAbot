@@ -40,7 +40,7 @@ type ProviderDirectoryEntry = {
   freeEntitlementVerified: false; sourceId: string; sourceUrl: string; sourceSnapshot: string;
 };
 type ProviderDirectorySource = { id: string; name: string; url: string; repository: string; license: string; role: string; snapshot: string };
-type ProviderConnectionSummary = { id: string; provider: AIProviderId; connectionStatus: string; hasCredential: boolean };
+type ProviderConnectionSummary = { id: string; provider: AIProviderId; connectionStatus: string; hasCredential: boolean; accountContextConfigured?: boolean };
 type AIModelSummary = {
   id: string; provider: AIProviderId; providerLabel: string; label: string; modelId: string; costTier: 'free' | 'paid'; allowedByPolicy: boolean;
   active: boolean; isDefault: boolean; keyConfigured: boolean; cooldownUntil?: string | null; providerCooldownUntil?: string | null;
@@ -291,6 +291,9 @@ export default function App() {
   const [openRouterConnectionId,setOpenRouterConnectionId] = useState('');
   const [togetherApiKey,setTogetherApiKey] = useState('');
   const [togetherConnectionId,setTogetherConnectionId] = useState('');
+  const [cloudflareApiKey,setCloudflareApiKey] = useState('');
+  const [cloudflareAccountId,setCloudflareAccountId] = useState('');
+  const [cloudflareConnectionId,setCloudflareConnectionId] = useState('');
   const [providerDirectory,setProviderDirectory] = useState<ProviderDirectoryEntry[]>([]);
   const [providerDirectorySources,setProviderDirectorySources] = useState<ProviderDirectorySource[]>([]);
   const [providerDirectorySearch,setProviderDirectorySearch] = useState('');
@@ -658,6 +661,7 @@ export default function App() {
     setProviderConnections(connections);
     setOpenRouterConnectionId((current)=>connections.some((item)=>item.id===current&&item.provider==='openrouter')?current:(connections.find((item)=>item.provider==='openrouter')?.id||''));
     setTogetherConnectionId((current)=>connections.some((item)=>item.id===current&&item.provider==='together')?current:(connections.find((item)=>item.provider==='together')?.id||''));
+    setCloudflareConnectionId((current)=>connections.some((item)=>item.id===current&&item.provider==='cloudflare')?current:(connections.find((item)=>item.provider==='cloudflare')?.id||''));
   }
   async function saveOpenRouterConnection(){
     if(!isOwner||demoMode||!openRouterApiKey.trim())return;
@@ -679,6 +683,27 @@ export default function App() {
       await reloadProviderConnections();
       setAiGatewayNotice(rtl?'تم حفظ اتصال Together وتشفير المفتاح داخل الخادم.':'Together connection saved; the key was encrypted by the Worker.');
     }catch(e:any){setAiGatewayError(e.message||'Could not save Together connection.');}
+    finally{setAiBusy(false);}
+  }
+  async function saveCloudflareConnection(){
+    if(!isOwner||demoMode||!cloudflareApiKey.trim())return;
+    if(!/^[a-fA-F0-9]{32}$/.test(cloudflareAccountId)){
+      setAiGatewayError(rtl?'معرّف حساب Cloudflare يجب أن يتكون من 32 خانة سداسية عشرية.':'Cloudflare account ID must be exactly 32 hexadecimal characters.');
+      return;
+    }
+    setAiBusy(true);setAiGatewayError('');setAiGatewayNotice('');
+    try{
+      await callAiGateway('/owner/provider-connections/save',{
+        ...(cloudflareConnectionId?{id:cloudflareConnectionId}:{}),
+        provider:'cloudflare',
+        apiKey:cloudflareApiKey.trim(),
+        accountId:cloudflareAccountId
+      });
+      setCloudflareApiKey('');
+      setCloudflareAccountId('');
+      await reloadProviderConnections();
+      setAiGatewayNotice(rtl?'تم حفظ اتصال Cloudflare وتشفير المفتاح ومعرّف الحساب داخل الخادم.':'Cloudflare connection saved; the API token and account ID were encrypted by the Worker.');
+    }catch(e:any){setAiGatewayError(e.message||'Could not save Cloudflare connection.');}
     finally{setAiBusy(false);}
   }
   async function syncTogetherModelCatalog(){
@@ -1243,6 +1268,19 @@ export default function App() {
                    </div>
                    <small className="micro-note">{rtl?'يستخدم الاتصال المحفوظ لاكتشاف قائمة النماذج فقط عبر واجهة GET /v1/models؛ لا تُرسل طلبات توليد ولا تُنشأ صلاحيات وصول أو مجانية من نتيجة الاكتشاف.':'Uses the encrypted connection for GET /v1/models catalog discovery only. No generation request is sent, and discovery does not create access or free-entitlement evidence.'}</small>
                    {togetherCatalogSyncResult&&<p className="micro-note" role="status">{togetherCatalogSyncResult}</p>}
+                 </div>
+                 <div style={{borderTop:'1px solid var(--border)',marginTop:14,paddingTop:14}}>
+                   <b>{rtl?'ربط حساب Cloudflare Workers AI':'Cloudflare Workers AI account connection'}</b>
+                   <form onSubmit={e=>{e.preventDefault();void saveCloudflareConnection();}} style={{display:'grid',gap:8,marginTop:10}}>
+                     <select value={cloudflareConnectionId} onChange={e=>setCloudflareConnectionId(e.target.value)} disabled={aiBusy}>
+                       <option value="">{rtl?'إنشاء اتصال Cloudflare جديد':'Create a new Cloudflare connection'}</option>
+                       {providerConnections.filter(item=>item.provider==='cloudflare').map(item=><option key={item.id} value={item.id}>{item.id} · {item.accountContextConfigured?(rtl?'الحساب محفوظ':'Account configured'):(rtl?'الحساب غير مكتمل':'Account context missing')}</option>)}
+                     </select>
+                     <input type="password" autoComplete="new-password" value={cloudflareApiKey} onChange={e=>setCloudflareApiKey(e.target.value)} minLength={8} maxLength={1024} placeholder={rtl?'الصقي Cloudflare API Token':'Paste Cloudflare API token'} />
+                     <input value={cloudflareAccountId} onChange={e=>setCloudflareAccountId(e.target.value)} maxLength={32} autoCapitalize="none" spellCheck={false} placeholder={rtl?'Cloudflare Account ID (32 خانة hex)':'Cloudflare Account ID (32 hex characters)'} />
+                     <button className="secondary-button" type="submit" disabled={aiBusy||!cloudflareApiKey.trim()||!/^[a-fA-F0-9]{32}$/.test(cloudflareAccountId)}>{rtl?'حفظ اتصال Cloudflare مشفّراً':'Save encrypted Cloudflare connection'}</button>
+                   </form>
+                   <small className="micro-note">{rtl?'يُخزّن معرّف الحساب ومفتاح API مشفّرين داخل Worker ولا يظهران في قائمة الاتصالات. هذه الخطوة تحفظ سياق الحساب فقط؛ اكتشاف النماذج يبقى معطّلاً إلى أن يُثبت مخطط استجابة Cloudflare الرسمي.':'The Worker encrypts both the account ID and API token; neither is returned in connection lists. This saves account context only. Model discovery remains disabled until Cloudflare documents or verifies the model-item response schema.'}</small>
                  </div>
                  <div className="admin-table" style={{marginTop:12}}>
                    {providerDirectory.map(item=><div className="admin-record" key={item.id}>
