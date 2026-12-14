@@ -728,7 +728,7 @@ function publicProviderConnection(record) {
     updatedAt: record.updatedAt,
     lastVerifiedAt: record.lastVerifiedAt,
     hasCredential: true,
-    accountContextConfigured: record.providerContext?.kind === 'cloudflare_account' && record.providerContext.encryptedAccountId?.algorithm === 'AES-256-GCM'
+    accountContextConfigured: Boolean(record.providerContext?.kind === 'cloudflare_account' && record.providerContext.encryptedAccountId?.algorithm === 'AES-256-GCM')
   };
 }
 
@@ -849,7 +849,7 @@ async function handleOwnerProviderConnectionRoute(path, body, env) {
     const provider = typeof body.provider === 'string' ? body.provider.trim() : '';
     if (!Object.hasOwn(PROVIDERS, provider)) throw new Error('provider_not_supported');
     const apiKey = typeof body.apiKey === 'string' ? body.apiKey.trim() : '';
-    if (apiKey.length < 8 || apiKey.length > 1024 || /[\\r\\n]/.test(apiKey)) throw new Error('api_key_invalid');
+    if (apiKey.length < 8 || apiKey.length > 1024 || /[\r\n]/.test(apiKey)) throw new Error('api_key_invalid');
     const hasAccountId = Object.hasOwn(body, 'accountId');
     if (provider !== 'cloudflare' && hasAccountId) throw new Error('provider_account_context_not_supported');
     if (hasAccountId && (typeof body.accountId !== 'string' || !/^[a-f0-9]{32}$/i.test(body.accountId))) {
