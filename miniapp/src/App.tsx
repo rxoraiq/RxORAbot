@@ -142,7 +142,8 @@ const copy = {
     interactions:'Drug interactions', alternatives:'Alternatives', prices:'Medicine prices', warnings:'Warnings & precautions',
     clinicalUnavailable:'Not available until a verified drug-data provider and regional source are connected. No interaction, alternative or price result is generated from guesses.',
     notificationsHint:'No live notification feed is connected yet.', notificationsStatus:'Feed not connected', notificationsEmptyDetail:'Your inbox is currently empty. Supported account and service updates will appear here after the notification feed is connected.', notificationsNoSamples:'No sample or placeholder notifications are shown.', all:'All', unread:'Unread', safetyAlerts:'Safety', system:'System',
-    settingsTitle:'Settings & navigation', settingsHint:'Manage your preferences and open every RxORA section from one place.', navigationSection:'Navigation', preferencesSection:'Preferences', supportSection:'Support & policies', noOptionsFound:'No options found', appearance:'Appearance', dark:'Dark', light:'Light', black:'Black', language:'Language',
+    settingsTitle:'Settings & navigation', settingsHint:'Manage your preferences and open every RxORA section from one place.', navigationSection:'Navigation',
+    quickActions:'Quick actions', quickActionsHint:'Choose a service to open.', quickAsk:'Ask RxORA AI', quickAskHint:'Ask a general educational question.', quickScan:'Prescription preview', quickScanHint:'Preview images or PDFs on this device only.', quickCalculator:'Dose calculator', quickCalculatorHint:'Convert an amount already prescribed by a clinician.', quickSafety:'Drug safety center', quickSafetyHint:'Review available medication-safety information.', quickReminders:'Reminders', quickRemindersHint:'Open your medication organizer.', closeQuickActions:'Close quick actions', preferencesSection:'Preferences', supportSection:'Support & policies', noOptionsFound:'No options found', appearance:'Appearance', dark:'Dark', light:'Light', black:'Black', language:'Language',
     timezone:'Time zone', useDeviceTimeZone:'Use device time zone', timezoneSaved:'Time zone saved.', preferenceSaved:'Preferences saved.',
     showTelegramId:'Show my Telegram ID', hideTelegramId:'Hide my Telegram ID', copyTelegramId:'Copy ID', bootstrapFailed:'RxORA could not load your account. Check your connection and try again.', retry:'Retry',
     fullscreenFailed:'Telegram could not enter fullscreen. You can continue using the app normally.', filesMaxCount:'You can select up to 10 files.', duplicateFiles:'Duplicate files were skipped.', fileTypeUnsupported:'Only JPG, PNG, WEBP and PDF files are supported.',
@@ -207,7 +208,8 @@ const copy = {
     interactions:'التداخلات الدوائية', alternatives:'الأدوية البديلة', prices:'أسعار الأدوية', warnings:'التحذيرات والاحتياطات',
     clinicalUnavailable:'غير متاحة إلى أن يتم ربط مصدر دوائي موثوق ومصدر أسعار حسب البلد. لن يتم إنشاء نتيجة تداخل أو بديل أو سعر بالتخمين.',
     notificationsHint:'لا يوجد مصدر إشعارات مباشر مرتبط حالياً.', notificationsStatus:'مصدر الإشعارات غير مرتبط', notificationsEmptyDetail:'صندوق الوارد فارغ حالياً. ستظهر تحديثات الحساب والخدمة المدعومة هنا بعد ربط مصدر الإشعارات.', notificationsNoSamples:'لا نعرض إشعارات تجريبية أو وهمية.', all:'الكل', unread:'غير المقروء', safetyAlerts:'السلامة', system:'النظام',
-    settingsTitle:'الإعدادات والتنقل', settingsHint:'أديري تفضيلاتك وافتحي جميع أقسام RxORA من مكان واحد.', navigationSection:'التنقل', preferencesSection:'التفضيلات', supportSection:'الدعم والسياسات', noOptionsFound:'لا توجد نتائج', appearance:'المظهر', dark:'داكن', light:'فاتح', black:'أسود', language:'اللغة',
+    settingsTitle:'الإعدادات والتنقل', settingsHint:'أديري تفضيلاتك وافتحي جميع أقسام RxORA من مكان واحد.', navigationSection:'التنقل',
+    quickActions:'إجراءات سريعة', quickActionsHint:'اختاري الخدمة التي تريدين فتحها.', quickAsk:'اسألي مساعد RxORA', quickAskHint:'اطرحي سؤالاً تعليمياً عاماً.', quickScan:'معاينة الوصفات', quickScanHint:'عايني الصور وملفات PDF على هذا الجهاز فقط.', quickCalculator:'حاسبة الجرعات', quickCalculatorHint:'حوّلي كمية موصوفة مسبقاً من مختص.', quickSafety:'مركز سلامة الأدوية', quickSafetyHint:'راجعي معلومات سلامة الأدوية المتاحة.', quickReminders:'التذكيرات', quickRemindersHint:'افتحي منظم مواعيد الأدوية.', closeQuickActions:'إغلاق الإجراءات السريعة', preferencesSection:'التفضيلات', supportSection:'الدعم والسياسات', noOptionsFound:'لا توجد نتائج', appearance:'المظهر', dark:'داكن', light:'فاتح', black:'أسود', language:'اللغة',
     timezone:'المنطقة الزمنية', useDeviceTimeZone:'استخدام منطقة الجهاز', timezoneSaved:'تم حفظ المنطقة الزمنية.', preferenceSaved:'تم حفظ التفضيلات.',
     showTelegramId:'إظهار معرّف Telegram', hideTelegramId:'إخفاء معرّف Telegram', copyTelegramId:'نسخ المعرّف', bootstrapFailed:'تعذر تحميل حساب RxORA. تحققي من الاتصال وحاولي مرة أخرى.', retry:'إعادة المحاولة',
     fullscreenFailed:'تعذر على Telegram تفعيل ملء الشاشة. يمكنك متابعة استخدام التطبيق بصورة طبيعية.', filesMaxCount:'يمكن اختيار 10 ملفات كحد أقصى.', duplicateFiles:'تم تجاهل الملفات المكررة.', fileTypeUnsupported:'الأنواع المدعومة فقط JPG وPNG وWEBP وPDF.',
@@ -258,6 +260,7 @@ export default function App() {
   const [lang,setLang] = useState<Lang>('en');
   const [theme,setTheme] = useState<Theme>('dark');
   const [page,setPage] = useState<Page>('home');
+  const [quickActionsOpen,setQuickActionsOpen] = useState(false);
   const [profile,setProfile] = useState<Profile|null>(null);
   const [bootstrapError,setBootstrapError] = useState('');
   const [demoMode,setDemoMode] = useState(false);
@@ -498,12 +501,25 @@ export default function App() {
   useEffect(() => {
     if (!tg?.BackButton) return;
     const onBack = () => {
+      if (quickActionsOpen) {
+        setQuickActionsOpen(false);
+        return;
+      }
       setPage('home');
     };
-    if (page !== 'home') { tg.BackButton.show(); tg.BackButton.onClick(onBack); }
+    if (quickActionsOpen || page !== 'home') { tg.BackButton.show(); tg.BackButton.onClick(onBack); }
     else tg.BackButton.hide();
     return () => tg.BackButton?.offClick(onBack);
-  },[page]);
+  },[page,quickActionsOpen]);
+
+  useEffect(() => {
+    if (!quickActionsOpen) return;
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') setQuickActionsOpen(false);
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  },[quickActionsOpen]);
 
   async function buySelectedPlan() {
     if (localPreviewRuntime) { setNotice(rtl ? 'الدفع معطّل في المعاينة المحلية.' : 'Payments are disabled in local preview.'); return; }
@@ -541,7 +557,7 @@ export default function App() {
   },[page,selectedPlan,billing,autoRenew,lang,profile?.premiumEmojiId]);
 
   function tap(){tg?.HapticFeedback?.selectionChanged();}
-  function navigate(next:Page){tap();setPage(next);setError('');setNotice('');}
+  function navigate(next:Page){tap();setQuickActionsOpen(false);setPage(next);setError('');setNotice('');}
   function toggleTelegramFullscreen(){
     if(!tg?.isVersionAtLeast?.('8.0') || (!tg.requestFullscreen && !tg.exitFullscreen)){setNotice(t.fullscreenUnsupported);return;}
     if(isTelegramFullscreen){tg.exitFullscreen?.();}else{tg.requestFullscreen?.();}
@@ -940,6 +956,13 @@ export default function App() {
     {id:'schedule' as Page,icon:Clock3,label:t.reminders},
     {id:'notifications' as Page,icon:Bell,label:t.notifications},
     {id:'premium' as Page,icon:Zap,label:t.premium}
+  ];
+  const quickActionItems = [
+    {id:'assistant',page:'assistant' as Page,icon:Bot,title:t.quickAsk,description:t.quickAskHint,tone:'blue'},
+    {id:'scan',page:'scan' as Page,icon:FileText,title:t.quickScan,description:t.quickScanHint,tone:'cyan'},
+    {id:'calculator',page:'calculator' as Page,icon:Calculator,title:t.quickCalculator,description:t.quickCalculatorHint,tone:'violet'},
+    {id:'clinical',page:'clinical' as Page,icon:ShieldCheck,title:t.quickSafety,description:t.quickSafetyHint,tone:'green'},
+    {id:'schedule',page:'schedule' as Page,icon:Bell,title:t.quickReminders,description:t.quickRemindersHint,tone:'amber'}
   ];
 
   if(deletionComplete)return <div className={`loading-screen ${theme} bootstrap-error`}><img src="/brand/rxora-mark.png" alt="RxORA"/><img className="loading-wordmark" src="/brand/rxora-wordmark.png" alt="RxORA"/><p>{rtl?'تم استلام طلب حذف بيانات RxORA.':'Your RxORA data-deletion request has been processed.'}</p><button className="primary-button" onClick={()=>tg?.close?.()}>{rtl?'العودة إلى Telegram':'Return to Telegram'}</button></div>;
@@ -1370,11 +1393,31 @@ export default function App() {
       {!pendingGate&&<>
         <footer className="bottom-nav glass">
           {nav.map(({id,icon:Icon,label})=><button key={id} className={page===id?'active':''} aria-current={page===id?'page':undefined} onClick={()=>navigate(id)}>{id==='assistant'?<span className="nav-ai-mark"><img src="/brand/rxora-mark.png" alt=""/></span>:<Icon size={19}/>}<small>{label}</small></button>)}
-          <button className="add-nav-button" onClick={()=>navigate('scan')} aria-label={t.scan} title={t.scan}><Plus size={27}/></button>
+          <button className={`add-nav-button ${quickActionsOpen?'active':''}`} type="button" onClick={()=>{tap();setQuickActionsOpen(open=>!open);}} aria-label={t.quickActions} aria-expanded={quickActionsOpen} aria-haspopup="dialog" aria-controls="quick-actions-dialog" title={t.quickActions}><Plus size={27}/></button>
         </footer>
-
       </>}
 
+      {quickActionsOpen && !pendingGate && <div className="quick-actions-layer">
+        <button className="quick-actions-backdrop" type="button" onClick={()=>setQuickActionsOpen(false)} aria-label={t.closeQuickActions}/>
+        <section id="quick-actions-dialog" className="quick-actions-sheet glass" role="dialog" aria-modal="true" aria-labelledby="quick-actions-title">
+          <div className="quick-actions-handle" aria-hidden="true"/>
+          <div className="quick-actions-heading">
+            <div>
+              <div className="eyebrow"><Sparkles size={14}/> RXORA</div>
+              <h2 id="quick-actions-title">{t.quickActions}</h2>
+              <p>{t.quickActionsHint}</p>
+            </div>
+            <button className="icon-button" type="button" onClick={()=>setQuickActionsOpen(false)} aria-label={t.closeQuickActions}><X size={18}/></button>
+          </div>
+          <div className="quick-actions-grid">
+            {quickActionItems.map(({id,page:targetPage,icon:Icon,title,description,tone})=><button key={id} type="button" className="quick-action-card" onClick={()=>navigate(targetPage)}>
+              <span className={`quick-action-icon ${tone}`}><Icon size={20}/></span>
+              <span className="quick-action-copy"><b>{title}</b><small>{description}</small></span>
+              <ChevronRight className="quick-action-arrow" size={15}/>
+            </button>)}
+          </div>
+        </section>
+      </div>}
 
     </div>
   );
