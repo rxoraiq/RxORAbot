@@ -2,17 +2,13 @@
 import { api, db } from 'sdk';
 import { and, eq } from 'sdk/db';
 import { premiumEmojiAssets } from '../schema.js';
+import { getEmojiLabel } from './message-utils.js';
 
 const VALID_LABELS = new Set([
   'general', 'brand', 'app', 'scan', 'drug', 'premium',
   'reminder', 'privacy', 'support', 'success', 'warning', 'admin'
 ]);
 
-function labelFromMessage(message) {
-  const source = `${message.caption || ''} ${message.text || ''}`.toLowerCase();
-  const match = source.match(/#(brand|app|scan|drug|premium|reminder|privacy|support|success|warning|admin|general)\b/);
-  return match && VALID_LABELS.has(match[1]) ? match[1] : 'general';
-}
 
 export async function capturePremiumEmojis(message, ownerId) {
   const target = message.reply_to_message || message;
@@ -25,7 +21,8 @@ export async function capturePremiumEmojis(message, ownerId) {
     .map((entity) => String(entity.custom_emoji_id)))];
 
   if (!ids.length) return 0;
-  const label = labelFromMessage(target);
+  // An explicit tag on /emoji_add takes precedence over a tag on the source message.
+  const label = getEmojiLabel(message, target);
   const stickers = await api.getCustomEmojiStickers({ custom_emoji_ids: ids });
   let saved = 0;
 

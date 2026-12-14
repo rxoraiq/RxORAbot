@@ -234,12 +234,14 @@ export default async function (message) {
       const count = await capturePremiumEmojis(message, message.from.id);
       await sendToMessage(message, {
         text: count
-          ? `Premium emoji inbox: saved ${count} custom emoji asset(s).`
-          : 'Reply to a message containing one or more Premium custom emojis, then send /emoji_add. You can add a category tag such as #scan or #premium.'
+          ? (lang === 'ar' ? `تم حفظ ${count} من إيموجيات Premium.` : `Premium emoji inbox: saved ${count} custom emoji asset(s).`)
+          : (lang === 'ar'
+            ? 'ردّي على رسالة تحتوي إيموجي Premium ثم أرسلي /emoji_add. يمكنك إضافة تصنيف مثل #scan أو #premium إلى الأمر.'
+            : 'Reply to a message containing one or more Premium custom emojis, then send /emoji_add. Add a category tag such as #scan or #premium to the command.')
       });
     } catch (error) {
       console.error('Premium emoji command failed', { type: error?.name || 'Error' });
-      await sendToMessage(message, { text: 'The Premium emoji could not be saved. Please retry.' });
+      await sendToMessage(message, { text: lang === 'ar' ? 'تعذر حفظ إيموجي Premium. حاولي مرة أخرى.' : 'The Premium emoji could not be saved. Please retry.' });
     }
     return;
   }
